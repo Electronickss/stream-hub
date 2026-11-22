@@ -62,11 +62,11 @@
 
 ## 7. Cross-platform CI and docs
 
-- [x] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push; verified by CI run `45074575999`
-- [ ] 7.2 Add a release workflow that publishes four uniquely named shell artifacts to GitHub Releases on `v*` tags, including macOS arm64 and x64; workflow added but no dry run has been verified on GitHub
+- [x] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push; verified by CI runs `45074575999` and `45078531370`
+- [x] 7.2 Add a release workflow that builds four uniquely named shell artifacts to GitHub Releases on `v*` tags, including macOS arm64 and x64; four-artifact build path verified by release run `45078534837`, with `publish release` skipped for manual `publish=false`
 - [x] 7.3 Document build and run steps for each OS in `README.md`, and verify the commands succeed on the runner for that OS
 - [x] 7.4 Add an example source file with placeholder URLs only and verify it passes the schema validation test — `example_source_file_matches_schema`
-- [ ] 7.5 Add Intel macOS (`x86_64-apple-darwin`) to CI and release matrices; verification pending
+- [x] 7.5 Add Intel macOS (`x86_64-apple-darwin`) to CI and release matrices; verified by CI run `45078531370` and release build run `45078534837`
 
 ## 8. Integration verification
 
@@ -88,5 +88,6 @@
 
 ## Workflow follow-up
 
+- Exercise `publish release` with an explicit `v*` tag before archive; manual `publish=false` runs intentionally skip publication.
 - Archive the change after review is satisfied, using the OpenSpec archive workflow.
 - Verify the archived result with `openspec status` and confirm the delta specs were promoted into `openspec/specs/`.
