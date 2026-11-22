@@ -73,6 +73,7 @@
 - [x] 8.1 Run an end-to-end CLI flow from a fixture schedule and source file through candidate selection to a fake player launch — `play_auto_selects_and_reaps_fake_player`
 - [x] 8.2 Run `openspec validate nfl-streams-client --strict` and verify it reports no errors; passes locally
 - [x] 8.3 Re-read every spec requirement and confirm at least one passing test or observable shell behavior exists for each scenario; see regression coverage sections in `docs/`
+- [x] 8.4 Fix native shell startup to enumerate displays from the active eframe frame; verified by `displays_from_headless_frame_are_empty` and local macOS launch without an event loop recreation error
 
 ## Bug regression ledger
 
@@ -85,6 +86,7 @@
 - External-player grid placement had no backend-aware fallback; covered by `wayland_placement_uses_manual_status` and `grid_bounds_and_manual_fallback_cover_all_active_streams`.
 - Linux placement called Xlib function-pointer fields as methods; covered by the Linux matrix in CI run `45074575999`.
 - Windows IPC used a nonexistent Tokio named-pipe client type and imported a Unix-only config helper; covered by the Windows matrix in CI run `45074575999`.
+- Native shells created and discarded a winit event loop before eframe startup, which failed on macOS with `EventLoop can't be recreated`; covered by `displays_from_headless_frame_are_empty`, the single GUI event loop scenario, and local macOS launch.
 
 ## Workflow follow-up
 
