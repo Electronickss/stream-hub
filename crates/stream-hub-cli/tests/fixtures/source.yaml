@@ -1,0 +1,7 @@
+version: 1
+streams:
+  - id: playable-source
+    game_id: "2024_01_KC_BAL"
+    url: https://example.invalid/watch?game=kc-bal&quality=high
+    label: Reserved test stream
+    priority: 10

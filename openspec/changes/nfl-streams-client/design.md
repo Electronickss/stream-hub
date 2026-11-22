@@ -36,15 +36,19 @@ nflfastR and nflfastpy are R and Python packages; no maintained Rust equivalent 
 
 Alternative considered: shelling out to R or Python. Rejected because it adds a runtime dependency the specs forbid. Alternative considered: ESPN API. Rejected for now because the user asked for nflverse data; the provider interface keeps that door open.
 
-### 3. YAML source schema and validation
+### 3. YAML sources plus runtime aggregator discovery
 
-Source file has a `version`, `defaults`, and a `streams` list. Each entry has a stable id, league, either `game_id` or `season`/`week`/`home`/`away`, a `url`, a `label`, and an integer `priority`. An optional `player` field overrides the global player command. Parsing uses `serde_yaml`; validation is a second pass that reports file path and list index for each problem. Invalid entries are skipped with a warning while valid entries remain usable.
+A user-maintained YAML source file has `version`, `defaults`, and a `streams` list. Each entry has a stable id, league, either `game_id` or `season`/`week`/`home`/`away`, a `url`, a `label`, and an integer `priority`. An optional `player` field is an allowlisted identifier, never a path or command. URLs must use http(s) and are passed byte-for-byte. Parsing uses `yaml_serde`; validation reports file path and list index, skips invalid entries, and keeps valid ones usable.
 
-Alternative considered: M3U. Rejected because it carries too little schedule metadata for game matching.
+Two built-in presets (`sportsurge`, `nflbite`) are enabled as runtime discovery sources. Discovery fetches each landing page, extracts bounded http(s) links, associates them with games using team/date labels, and health-checks each link with a bounded request. Discovered URLs live only in memory for the session; no URL is written to the repository, fixtures, docs, or tests. User YAML entries and discovered entries share one candidate model.
 
-### 4. Matching and precedence
+Alternative considered: M3U. Rejected because it carries too little schedule metadata for game matching. Alternative considered: persisting scraped URLs. Rejected because volatile aggregator output should not become user-maintained state.
 
-A match index is built from the schedule per refresh. Entries resolve first by stable `game_id`, then by the `season`/`week`/team pair. Results sort by descending `priority`, then original file order. The chosen candidate is exposed to the shell with its label and source id so the UI can explain why it won.
+### 4. Matching, health testing, and automatic selection
+
+A match index is built from the schedule per refresh. Entries resolve first by stable `game_id`, then by the `season`/`week`/team pair (including game type). Candidates are health-tested for allowed scheme, successful bounded HTTP response, and stable game association. Score is priority, human-test pass, health, then freshness; ties keep discovery order. The shell starts the top-ranked healthy candidate when a game is selected, while keeping the reason available for diagnostics and manual override.
+
+RedZone is modelled as a channel candidate instead of a game: its stable identifier is `NFL_REDZONE`, it bypasses game matching, and the shell exposes it only when the loaded schedule has Sunday regular-season games and the current Eastern time is inside the 13:00-20:00 window. Discovery recognizes RedZone labels on links from already-enabled aggregator presets; the client ships no RedZone URL and keeps any discovered URL in memory for the session. A source entry may also declare `channel: redzone` to supply a user-owned URL.
 
 ### 5. External player process management
 
@@ -56,7 +60,7 @@ Alternative considered: libmpv embedded rendering. Rejected because it conflicts
 
 `winit` provides the shell control window, monitor enumeration, and resize events. Per-shell modules place windows with OS APIs: Win32 `SetWindowPos` on Windows, AppKit frame setting on macOS, and X11 move/resize on Linux. Wayland cannot reliably move another application's window, so on Wayland the client records the intended display and asks the user to place the player window, without claiming success. Each active stream has a layout record of stream id, mode (grid or pop-out), and target display id, persisted as JSON in the app data directory. On a monitor disconnect, affected records fall back to the primary display.
 
-The control window is the conductor: it lists games and candidates, shows which player process belongs to which tile, and owns layout controls. Player output lives in the external player's window; the shell arranges those windows into the grid or onto a chosen display. This keeps the external-player constraint intact while still giving a multiview result.
+The control window is the conductor: it lists games as the primary choice, starts the best healthy candidate automatically on selection, shows which player process belongs to which tile, and owns layout controls. Player output lives in the external player's window; the shell arranges those windows into the grid or onto a chosen display. This keeps the external-player constraint intact while still giving a multiview result.
 
 ### 7. Verification strategy
 

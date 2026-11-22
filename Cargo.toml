@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/stream-hub-core",
+    "crates/stream-hub-cli",
+    "crates/stream-hub-shell",
+    "shells/macos",
+    "shells/linux",
+    "shells/windows",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Electronickss/stream-hub.git"
+rust-version = "1.100.0"

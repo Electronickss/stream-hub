@@ -1,0 +1,14 @@
+version: 1
+streams:
+  - id: missing-url
+    game_id: "2024_01_KC_BAL"
+    label: Broken entry
+  - id: valid-entry
+    game_id: "2024_01_KC_BAL"
+    url: REPLACE_WITH_STREAM_URL
+    label: Working entry
+    priority: 3
+  - id: bad-scheme
+    game_id: "2024_01_KC_BAL"
+    url: ftp://example.invalid/live
+    priority: 2

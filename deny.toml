@@ -1,0 +1,46 @@
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is a pinned transitive dependency with no fixed release; migrate when upstream GUI crates drop it" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is a pinned transitive dependency with no fixed release; migrate when chrono migrates" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is pulled in by winit with no fixed release; upstream upgrade required" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is pulled in by accesskit with no fixed release; upstream upgrade required" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is pulled in by accesskit with no fixed release; upstream upgrade required" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is pulled in by zvariant with no fixed release; upstream upgrade required" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+highlight = "all"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

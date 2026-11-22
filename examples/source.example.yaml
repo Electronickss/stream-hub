@@ -1,0 +1,27 @@
+version: 1
+defaults:
+  priority: 5
+  player: mpv
+streams:
+  - id: example-by-game-id
+    league: nfl
+    game_id: "2026_01_KC_BAL"
+    url: REPLACE_WITH_STREAM_URL
+    label: KC at BAL
+    priority: 10
+  - id: example-by-fallback-key
+    league: nfl
+    season: 2026
+    game_type: REG
+    week: 1
+    gameday: 2026-09-10
+    home: BAL
+    away: KC
+    url: REPLACE_WITH_STREAM_URL
+    label: KC at BAL fallback
+    priority: 5
+  - id: example-redzone
+    channel: redzone
+    url: REPLACE_WITH_STREAM_URL
+    label: NFL RedZone
+    priority: 8

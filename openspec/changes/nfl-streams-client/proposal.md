@@ -11,6 +11,7 @@ Watching several live games at once currently means juggling scattered websites,
 - Add a YAML source file that maps league/season/week/game identifiers to candidate stream entries with labels and precedence. The client ships no streams; all entries are user-supplied.
 - Add stream selection logic that joins the current schedule to the source file and exposes playable candidates.
 - Hand selected streams off to an external player (mpv, VLC, or a configured browser command) instead of embedding a video renderer.
+- Discover RedZone-labelled links from enabled aggregator presets during the Sunday NFL window and expose them as a separate channel candidate without bundling any URL.
 - Add a native window layout with a grid view and per-stream pop-out windows that can be assigned to any connected display.
 - Add persistent configuration and window layout state with per-OS paths.
 
@@ -20,9 +21,9 @@ Watching several live games at once currently means juggling scattered websites,
 
 - `cross-platform-shell`: The shared Rust core runs behind native shells on macOS, Linux, and Windows, with per-OS config paths and process launching.
 - `sport-schedule`: Discover games for a sport and time window through a provider interface; ship an NFL provider backed by the nflverse schedule dataset with local caching and offline fallback.
-- `stream-source-registry`: Load, validate, and query a user-maintained YAML file of stream candidates, matching entries to schedule games and applying precedence.
+- `stream-source-registry`: Load, validate, and query a user-maintained YAML file of stream candidates, match entries to schedule games, discover RedZone channel candidates during the Sunday window, and apply precedence.
 - `stream-playback`: Resolve a chosen stream candidate to a playable URL and launch an external player with per-OS command handling and user overrides.
-- `multi-display-windowing`: Enumerate connected displays, render all active streams in a grid, and pop any stream into its own window placed on a chosen display.
+- `multi-display-windowing`: Enumerate connected displays, arrange external player windows into a grid, and pop any stream into its own window placed on a chosen display.
 
 ### Modified Capabilities
 

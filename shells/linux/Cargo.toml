@@ -1,0 +1,11 @@
+[package]
+name = "stream-hub-linux"
+description = "Linux native shell for stream-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+stream-hub-shell = { version = "0.1", path = "../../crates/stream-hub-shell" }
