@@ -11,7 +11,7 @@ use tokio::time::{Instant, sleep, timeout};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
 const REQUEST_ID: u64 = 1;
 
@@ -40,7 +40,7 @@ enum IpcStream {
     #[cfg(unix)]
     Unix(UnixStream),
     #[cfg(windows)]
-    NamedPipe(tokio::net::windows::named_pipe::Client),
+    NamedPipe(NamedPipeClient),
 }
 
 impl AsyncRead for IpcStream {

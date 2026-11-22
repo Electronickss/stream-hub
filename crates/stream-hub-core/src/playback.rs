@@ -15,7 +15,9 @@ use process_wrap::std::JobObject;
 use process_wrap::std::ProcessGroup;
 use thiserror::Error;
 
-use crate::config::{PlayerCommand, PlayerConfig, data_dir};
+#[cfg(not(windows))]
+use crate::config::data_dir;
+use crate::config::{PlayerCommand, PlayerConfig};
 use crate::source::is_allowed_url;
 
 static LAUNCH_COUNTER: AtomicU64 = AtomicU64::new(1);

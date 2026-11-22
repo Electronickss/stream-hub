@@ -287,10 +287,10 @@ fn place_xlib_window(display: NonNull<c_void>, handle: u64, rect: Rect) -> Resul
     let xlib = Xlib::open().map_err(|error| error.to_string())?;
     let display = display.as_ptr() as *mut x11_dl::xlib::Display;
     unsafe {
-        if xlib.XMoveWindow(display, handle as c_ulong, rect.x as c_int, rect.y as c_int) == 0 {
+        if (xlib.XMoveWindow)(display, handle as c_ulong, rect.x as c_int, rect.y as c_int) == 0 {
             return Err("XMoveWindow failed".into());
         }
-        if xlib.XResizeWindow(
+        if (xlib.XResizeWindow)(
             display,
             handle as c_ulong,
             rect.width as c_uint,
@@ -299,7 +299,7 @@ fn place_xlib_window(display: NonNull<c_void>, handle: u64, rect: Rect) -> Resul
         {
             return Err("XResizeWindow failed".into());
         }
-        xlib.XFlush(display);
+        (xlib.XFlush)(display);
     }
     Ok(())
 }
