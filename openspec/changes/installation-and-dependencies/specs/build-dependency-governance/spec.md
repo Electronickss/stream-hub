@@ -2,9 +2,9 @@
 
 ## Purpose
 
-Keeps build dependencies reproducible, visible, and checked so vulnerabilities and license problems are caught before a release rather than after it.
+Extends the dependency governance established by `nfl-streams-client` with automated update proposals and a release software bill of materials, without redefining the inherited lockfile, MSRV, audit, or license gates.
 
-## ADDED Requirements
+## MODIFIED Requirements
 
 ### Requirement: Locked dependency graph
 The repository MUST commit `Cargo.lock` and all builds MUST use it.
@@ -20,13 +20,6 @@ The repository MUST declare a minimum supported Rust version and CI MUST build a
 - **WHEN** CI runs on the declared minimum Rust version
 - **THEN** the workspace builds successfully
 
-### Requirement: Automated update proposals
-Dependency updates MUST arrive as automated pull requests rather than silent lockfile changes on release branches.
-
-#### Scenario: New crate version
-- **WHEN** a direct dependency publishes a compatible update
-- **THEN** an automated pull request is opened with the change and CI results attached
-
 ### Requirement: Vulnerability gate
 CI MUST fail when a dependency has a known vulnerability above the configured severity threshold.
 
@@ -41,9 +34,22 @@ CI MUST fail when a dependency has a license outside the allowed set.
 - **WHEN** a dependency declares a license not in the allowed set
 - **THEN** the build fails and the report names the dependency and license
 
+## ADDED Requirements
+
+### Requirement: Automated update proposals
+Dependency updates MUST arrive as automated pull requests rather than silent lockfile changes on release branches.
+
+#### Scenario: New crate version
+- **WHEN** a direct dependency publishes a compatible update
+- **THEN** an automated pull request is opened with the change and CI results attached
+
+#### Scenario: GitHub Actions update
+- **WHEN** a GitHub Action used by the repository publishes a compatible update
+- **THEN** an automated pull request is opened in the same grouped update flow
+
 ### Requirement: Release software bill of materials
 Each release MUST include a software bill of materials listing shipped dependencies and their versions.
 
 #### Scenario: Release artifact set
 - **WHEN** a release is published
-- **THEN** its artifacts include the native installer and a software bill of materials for that OS
+- **THEN** its artifacts include the native installer and a CycloneDX software bill of materials for that OS

@@ -7,15 +7,19 @@ Ranks candidate streams against current conditions and moves playback to a bette
 ## ADDED Requirements
 
 ### Requirement: Condition-aware ranking
-The client MUST rank candidates using configured source priority together with network headroom, device capacity, and available per-stream telemetry.
+The client MUST rank candidates using configured source priority and network headroom as primary inputs, with available local playback metrics, stream-endpoint observation, and device capacity pressure as modifiers.
 
 #### Scenario: Better source available
-- **WHEN** two candidates exist and one has telemetry showing a higher stable bitrate within current headroom
+- **WHEN** two candidates exist and one has local metrics showing a higher stable bitrate within current headroom
 - **THEN** that candidate ranks above the other despite equal configured priority
 
-#### Scenario: No telemetry
-- **WHEN** neither candidate has telemetry
-- **THEN** ranking uses configured priority and network headroom only and the shell says which signals were available
+#### Scenario: No local metrics
+- **WHEN** neither candidate has local playback metrics but network headroom is known
+- **THEN** ranking uses configured priority and network headroom and the shell says that local metrics were unavailable
+
+#### Scenario: Endpoint observation only
+- **WHEN** a candidate has no local metrics but has a stable stream-endpoint observation within headroom
+- **THEN** that observation can improve its confidence without being represented as local playback quality
 
 ### Requirement: Sustained degradation trigger
 The client MUST NOT switch streams until degraded conditions persist for a configured evaluation window.
@@ -42,9 +46,13 @@ The client MUST require a replacement candidate to beat the current stream by a 
 ### Requirement: Sufficient signal for automatic switching
 Automatic switching MUST be disabled unless the client has enough signal to make a defensible ranking.
 
-#### Scenario: Unknown conditions
-- **WHEN** network capability is unknown and no active stream has telemetry
+#### Scenario: All signals unknown
+- **WHEN** network capability is unknown and no active stream has local playback metrics or endpoint observation
 - **THEN** the client does not switch automatically and reports that the signals are insufficient
+
+#### Scenario: Local metrics missing but network known
+- **WHEN** network headroom is known but local playback metrics are unavailable
+- **THEN** automatic switching remains possible with reduced confidence and the shell identifies the missing signal
 
 ### Requirement: Per-game user override
 The user MUST be able to pin a stream or disable automatic switching for an individual game.
@@ -57,7 +65,7 @@ The user MUST be able to pin a stream or disable automatic switching for an indi
 When a switch occurs, the client MUST reuse the display assignment and layout of the stream being replaced.
 
 #### Scenario: Switch a popped-out stream
-- **WHEN** a stream popped out onto a secondary display is switched
+- **WHEN** a stream placed on a secondary display is switched
 - **THEN** the replacement opens on that same display in the same window placement
 
 ### Requirement: Decision transparency

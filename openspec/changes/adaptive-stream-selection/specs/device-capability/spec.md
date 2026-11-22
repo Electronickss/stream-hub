@@ -2,34 +2,34 @@
 
 ## Purpose
 
-Estimates how much decoding work a machine can sustain so the client does not recommend or keep open more simultaneous streams than the device can handle.
+Estimates how many simultaneous streams the local machine can decode so selection can avoid overloading the device without refusing playback.
 
 ## ADDED Requirements
 
-### Requirement: Decode capacity estimate
-The client MUST estimate the number of simultaneous video decodes the device can sustain using local hardware information and observed process load.
+### Requirement: Local decode capacity estimate
+The client MUST estimate available decode slots from local CPU count, memory, and observed process load without requiring elevated privileges.
 
-#### Scenario: Capacity reported
-- **WHEN** the client initializes on a supported OS
-- **THEN** it reports a decode capacity estimate using only local information and without elevated privileges
+#### Scenario: Capacity estimate available
+- **WHEN** the client starts adaptive selection on a supported OS
+- **THEN** it produces a timestamped decode-capacity estimate from local signals only
 
-### Requirement: Concurrency warning
-The client MUST surface a warning when the number of active streams exceeds the estimated decode capacity.
+### Requirement: Manual capacity override
+The user MUST be able to replace the estimated decode capacity with a manual value.
 
-#### Scenario: Too many streams
-- **WHEN** a user opens more streams than the estimated capacity
-- **THEN** the shell warns that playback may degrade and names the active count and estimated capacity
-
-### Requirement: User capacity override
-The user MUST be able to override the estimated decode capacity with a fixed value.
-
-#### Scenario: Override applied
+#### Scenario: Override the estimate
 - **WHEN** the user sets a manual decode capacity
-- **THEN** all warnings and recommendations use that value instead of the estimate
+- **THEN** selection uses that value and the shell labels the capacity as manually configured
 
-### Requirement: No remote device data
-Device capability information MUST stay on the local machine.
+### Requirement: Advisory over-capacity signal
+Device capacity MUST be advisory: it may lower ranking confidence and raise an over-capacity warning, but it MUST NOT prevent the user from opening a stream.
 
-#### Scenario: No telemetry upload
-- **WHEN** capability estimation runs
-- **THEN** no device information is sent to the schedule source, probe target, or stream source
+#### Scenario: Opening beyond capacity
+- **WHEN** the user starts more streams than the estimated capacity
+- **THEN** the client shows an over-capacity warning and still starts the stream
+
+### Requirement: No remote device reporting
+Device information MUST NOT be included in probe requests, stream requests, or local playback metric reports.
+
+#### Scenario: Probe request contents
+- **WHEN** an active probe request is sent
+- **THEN** it contains no CPU, memory, process load, or other device-identifying information
