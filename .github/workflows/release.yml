@@ -38,6 +38,11 @@ jobs:
             package: stream-hub-macos
             binary: stream-hub-macos
             asset: stream-hub-aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            package: stream-hub-macos
+            binary: stream-hub-macos
+            asset: stream-hub-x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             package: stream-hub-linux
@@ -90,7 +95,7 @@ jobs:
           path: release-assets
           merge-multiple: true
       - name: Mark Unix assets executable
-        run: chmod +x release-assets/stream-hub-aarch64-apple-darwin release-assets/stream-hub-x86_64-unknown-linux-gnu
+        run: chmod +x release-assets/stream-hub-aarch64-apple-darwin release-assets/stream-hub-x86_64-apple-darwin release-assets/stream-hub-x86_64-unknown-linux-gnu
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

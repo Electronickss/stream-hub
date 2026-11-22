@@ -14,11 +14,11 @@ All scheduling, source parsing, selection, and playback-command behavior MUST li
 - **THEN** each links the same core library and exposes the same source-file and schedule behavior
 
 ### Requirement: Supported platforms
-The client MUST build and start on macOS, Linux, and Windows.
+The client MUST build and start on macOS arm64, macOS x64, Linux x64, and Windows x64.
 
 #### Scenario: Build matrix passes
-- **WHEN** the release build is run for macOS, Linux, and Windows targets
-- **THEN** all three shells compile and start without platform-specific feature flags from the user
+- **WHEN** the release build is run for macOS arm64, macOS x64, Linux x64, and Windows x64 targets
+- **THEN** all four target binaries compile and the native shells start without platform-specific feature flags from the user
 
 ### Requirement: Per-OS application directories
 Each shell MUST store configuration, cache, and logs in the user-appropriate application data directory for its operating system.
@@ -43,7 +43,7 @@ Pushing a `v*` tag MUST publish one release artifact per supported target to the
 
 #### Scenario: Tagged build publishes release assets
 - **WHEN** a tag matching `v*` is pushed
-- **THEN** the release workflow builds macOS arm64, Linux x64, and Windows x64 binaries, creates the GitHub Release named for that tag, and attaches one uniquely named binary per target
+- **THEN** the release workflow builds macOS arm64, macOS x64, Linux x64, and Windows x64 binaries, creates the GitHub Release named for that tag, and attaches one uniquely named binary per target
 
 #### Scenario: Manual run does not publish by default
 - **WHEN** the release workflow is dispatched manually without opting into publication
