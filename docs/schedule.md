@@ -48,6 +48,8 @@ A stable `game_id` wins over the fallback key. Fallback-key collisions are repor
 
 The shell's game list uses local gameday boundaries. Kickoff times are converted from Eastern time to the configured zone with `chrono-tz`.
 
+RedZone is a channel window, not a game. It is available when the loaded schedule contains an NFL regular-season game on the current Eastern Sunday and the current time is between 13:00 and 20:00 Eastern.
+
 ## Regression coverage
 
 - `schedule_fixture_maps_nflverse_columns`
@@ -60,3 +62,4 @@ The shell's game list uses local gameday boundaries. Kickoff times are converted
 - `no_cache_and_no_network_is_error`
 - `oversized_response_is_bounded`
 - `matching_supports_stable_id_fallback_and_collisions`
+- `redzone_window_requires_sunday_afternoon`

@@ -40,3 +40,14 @@ The client MUST support launching and tracking several player processes at the s
 #### Scenario: Two games at once
 - **WHEN** the user starts two streams
 - **THEN** two independent player processes are running and each can be stopped individually
+
+### Requirement: Player window handle acquisition
+When mpv exposes its JSON IPC socket, the client MUST query the launched player's window handle and use it for native placement. Failure to acquire the handle MUST NOT terminate playback or block stream selection.
+
+#### Scenario: Handle query succeeds
+- **WHEN** mpv answers the `window-id` IPC request with a window handle
+- **THEN** the shell attempts native placement for that player process
+
+#### Scenario: Handle query fails
+- **WHEN** IPC is unavailable, times out, or returns an error
+- **THEN** playback continues and the placement record reports that manual placement may be required

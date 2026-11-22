@@ -12,6 +12,21 @@ use crate::schedule::{FallbackGameKey, Game};
 
 pub const SOURCE_VERSION: u32 = 1;
 pub const STREAM_URL_SENTINEL: &str = "REPLACE_WITH_STREAM_URL";
+pub const REDZONE_GAME_ID: &str = "NFL_REDZONE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelKind {
+    RedZone,
+}
+
+impl ChannelKind {
+    pub fn game_id(self) -> &'static str {
+        match self {
+            Self::RedZone => REDZONE_GAME_ID,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SourceError {
@@ -53,6 +68,8 @@ pub struct StreamEntry {
     pub id: String,
     #[serde(default = "default_league")]
     pub league: String,
+    #[serde(default)]
+    pub channel: Option<ChannelKind>,
     #[serde(default)]
     pub game_id: Option<String>,
     #[serde(default)]
@@ -108,6 +125,7 @@ pub enum CandidateHealth {
 pub struct Candidate {
     pub id: String,
     pub game_id: String,
+    pub channel: Option<ChannelKind>,
     pub fallback_key: Option<FallbackGameKey>,
     pub url: String,
     pub label: String,
@@ -157,6 +175,18 @@ pub fn is_allowed_url(url: &str) -> bool {
 
 pub fn is_playable_url(url: &str) -> bool {
     url != STREAM_URL_SENTINEL && is_allowed_url(url)
+}
+
+pub fn is_redzone_label(label: &str) -> bool {
+    let tokens: Vec<String> = label
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_ascii_uppercase())
+        .collect();
+    tokens.contains(&"REDZONE".into())
+        || tokens
+            .windows(2)
+            .any(|pair| pair[0] == "RED" && pair[1] == "ZONE")
 }
 
 fn has_yaml_alias(text: &str) -> bool {
@@ -276,7 +306,12 @@ fn validate_file(
                 };
                 load.candidates.push(Candidate {
                     id: entry.id.clone(),
-                    game_id: entry.game_id.clone().unwrap_or_default(),
+                    game_id: entry
+                        .channel
+                        .map(|channel| channel.game_id().to_owned())
+                        .unwrap_or_else(|| entry.game_id.clone().unwrap_or_default())
+                        .to_owned(),
+                    channel: entry.channel,
                     fallback_key: fallback_key_for_entry(entry),
                     url: entry.url.clone(),
                     label: entry.label.clone().unwrap_or_else(|| entry.id.clone()),
@@ -316,8 +351,9 @@ fn validate_entry(
     if entry.id.trim().is_empty() {
         return Err("missing id".into());
     }
-    if entry.game_id.is_none() && fallback_key_for_entry(entry).is_none() {
-        return Err("missing game_id or fallback fields".into());
+    if entry.channel.is_none() && entry.game_id.is_none() && fallback_key_for_entry(entry).is_none()
+    {
+        return Err("missing channel, game_id, or fallback fields".into());
     }
     if entry.url.trim().is_empty() {
         return Err("missing url".into());
@@ -370,6 +406,12 @@ pub fn match_candidates(
         .collect();
     let mut matched = Vec::new();
     for mut candidate in candidates {
+        if let Some(channel) = candidate.channel {
+            candidate.game_id = channel.game_id().to_owned();
+            candidate.reason = format!("matched {channel:?} channel");
+            matched.push(candidate);
+            continue;
+        }
         let game = if candidate.game_id.is_empty() {
             candidate
                 .fallback_key
@@ -428,6 +470,10 @@ pub fn best_for_game<'a>(candidates: &'a [Candidate], game_id: &str) -> Option<&
             .then_with(|| left.order.cmp(&right.order))
     });
     game_candidates.into_iter().next()
+}
+
+pub fn best_for_channel(candidates: &[Candidate], channel: ChannelKind) -> Option<&Candidate> {
+    best_for_game(candidates, channel.game_id())
 }
 
 pub fn starter_source_yaml(game_id: &str, preset: &str) -> String {

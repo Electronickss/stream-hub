@@ -1,14 +1,18 @@
 use std::future::Future;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use reqwest::header::CONTENT_TYPE;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::schedule::Game;
-use crate::source::{Candidate, CandidateHealth, CandidateOrigin, is_allowed_url, is_playable_url};
+use crate::schedule::{self, Game};
+use crate::source::{
+    Candidate, CandidateHealth, CandidateOrigin, ChannelKind, is_allowed_url, is_playable_url,
+    is_redzone_label,
+};
 
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
@@ -134,11 +138,25 @@ pub async fn discover<C>(
 where
     C: DiscoveryHttpClient,
 {
+    discover_at(presets, games, http, max_bytes, Utc::now()).await
+}
+
+pub async fn discover_at<C>(
+    presets: &[SourcePreset],
+    games: &[Game],
+    http: &C,
+    max_bytes: u64,
+    now: DateTime<Utc>,
+) -> DiscoveryResult
+where
+    C: DiscoveryHttpClient,
+{
     let mut result = DiscoveryResult::default();
     let link_selector = match Selector::parse("a[href]") {
         Ok(selector) => selector,
         Err(_) => return result,
     };
+    let redzone_active = schedule::redzone_window_active(games, now);
     for preset in presets {
         let response = match http.get(&preset.landing_url, max_bytes).await {
             Ok(response) => response,
@@ -183,17 +201,33 @@ where
                 ));
                 continue;
             }
-            let label = link.text().collect::<String>().trim().to_owned();
-            let associated = associate_game(&label, games);
-            let Some(game) = associated else {
+            let text = link.text().collect::<String>().trim().to_owned();
+            let title = link.value().attr("title").unwrap_or_default();
+            let label = format!("{text} {title}").trim().to_owned();
+            let mut fallback_key = None;
+            let (game_id, channel, reason) = if redzone_active && is_redzone_label(&label) {
+                (
+                    ChannelKind::RedZone.game_id().to_owned(),
+                    Some(ChannelKind::RedZone),
+                    format!("discovered RedZone from {} preset", preset.name),
+                )
+            } else if let Some(game) = associate_game(&label, games) {
+                fallback_key = Some(game.fallback_key());
+                (
+                    game.game_id.clone(),
+                    None,
+                    format!("discovered from {} preset", preset.name),
+                )
+            } else {
                 continue;
             };
             index += 1;
             let id = format!("{}-{:03}", preset.id, index);
             result.candidates.push(Candidate {
                 id: id.clone(),
-                game_id: game.game_id.clone(),
-                fallback_key: Some(game.fallback_key()),
+                game_id,
+                channel,
+                fallback_key,
                 url: url.to_string(),
                 label: if label.is_empty() {
                     format!("{} stream {}", preset.name, index)
@@ -210,7 +244,7 @@ where
                 health: CandidateHealth::Unknown,
                 human_pass: false,
                 discovered_at: Some(chrono::Utc::now()),
-                reason: format!("discovered from {} preset", preset.name),
+                reason,
                 playable: is_playable_url(url.as_str()),
             });
         }

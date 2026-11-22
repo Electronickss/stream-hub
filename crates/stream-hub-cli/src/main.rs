@@ -115,13 +115,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 created_at: Utc::now(),
             };
             reports::record(report.clone())?;
-            match reports::forward(&config, &report).await? {
-                reports::Delivery::Sent => println!("report forwarded to operator"),
-                reports::Delivery::NotConfigured => {
+            match reports::forward(&config, &report).await {
+                Ok(reports::Delivery::Sent) => println!("report forwarded to operator"),
+                Ok(reports::Delivery::NotConfigured) => {
                     println!("{}", serde_json::to_string(&report)?);
                     eprintln!(
                         "no operator endpoint configured; report printed for manual forwarding"
                     );
+                }
+                Err(error) => {
+                    println!("{}", serde_json::to_string(&report)?);
+                    eprintln!("report saved locally but could not be forwarded: {error}");
                 }
             }
             Ok(())

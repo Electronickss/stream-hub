@@ -95,3 +95,18 @@ When a user chooses a game, the client MUST choose the highest-ranked healthy ca
 #### Scenario: No healthy candidate
 - **WHEN** a game has no healthy candidate
 - **THEN** the client reports that no stream is available for that game and leaves the application running
+
+### Requirement: RedZone channel discovery
+During the active Sunday channel window, the client MUST extract RedZone-labelled links from enabled aggregator landing pages and expose them as a channel candidate separate from game candidates. Outside that window it MUST NOT create RedZone candidates. The client MUST ship no RedZone URL and MUST retain runtime-discovered URLs only in memory.
+
+#### Scenario: RedZone appears during the window
+- **WHEN** an enabled aggregator landing page contains a link labelled RedZone during the active Sunday window
+- **THEN** the client creates a health-tested RedZone channel candidate that the user can start from the control window
+
+#### Scenario: RedZone appears outside the window
+- **WHEN** the same link appears outside the active Sunday window
+- **THEN** the client creates no RedZone candidate and reports no error
+
+#### Scenario: Manual RedZone entry
+- **WHEN** a source entry declares `channel: redzone` with an allowed URL
+- **THEN** the client validates it without game identifiers and exposes it as the same channel candidate type

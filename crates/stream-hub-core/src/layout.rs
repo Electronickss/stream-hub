@@ -93,6 +93,8 @@ pub struct LayoutRecord {
     pub display_id: String,
     #[serde(default)]
     pub tile: Option<usize>,
+    #[serde(default)]
+    pub placement: Option<Placement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,37 +201,84 @@ pub fn fit_to_display(rect: Rect, display: &Display) -> Rect {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlacementStatus {
     Verified,
     Attempted,
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowBackendKind {
+    Win32,
+    AppKit,
+    X11,
+    Wayland,
+    #[serde(other)]
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placement {
     pub status: PlacementStatus,
+    #[serde(default)]
+    pub backend: WindowBackendKind,
     pub requested: Rect,
     pub actual: Option<Rect>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 pub fn verify_placement(requested: Rect, actual: Option<Rect>, display: &Display) -> Placement {
-    match actual {
-        Some(actual) if actual == requested && display.contains(actual) => Placement {
-            status: PlacementStatus::Verified,
-            requested,
-            actual: Some(actual),
-        },
-        Some(actual) => Placement {
-            status: PlacementStatus::Attempted,
-            requested,
-            actual: Some(actual),
-        },
-        None => Placement {
-            status: PlacementStatus::Manual,
-            requested,
-            actual: None,
-        },
+    let (status, reason) = match actual {
+        Some(actual) if actual == requested && display.contains(actual) => {
+            (PlacementStatus::Verified, None)
+        }
+        Some(actual) if !display.contains(actual) => (
+            PlacementStatus::Attempted,
+            Some("window is outside the target display".into()),
+        ),
+        Some(_) => (PlacementStatus::Attempted, None),
+        None => (
+            PlacementStatus::Manual,
+            Some("window placement could not be verified".into()),
+        ),
+    };
+    Placement {
+        status,
+        backend: WindowBackendKind::Unknown,
+        requested,
+        actual,
+        reason,
+    }
+}
+
+pub fn native_placement(
+    backend: WindowBackendKind,
+    requested: Rect,
+    reason: Option<String>,
+) -> Placement {
+    Placement {
+        status: PlacementStatus::Attempted,
+        backend,
+        requested,
+        actual: None,
+        reason,
+    }
+}
+
+pub fn manual_placement(
+    backend: WindowBackendKind,
+    requested: Rect,
+    reason: impl Into<String>,
+) -> Placement {
+    Placement {
+        status: PlacementStatus::Manual,
+        backend,
+        requested,
+        actual: None,
+        reason: Some(reason.into()),
     }
 }
 

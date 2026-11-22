@@ -91,3 +91,38 @@ fn play_auto_selects_and_reaps_fake_player() {
         "{stdout}"
     );
 }
+
+#[test]
+fn report_forward_failure_remains_non_fatal() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("stream-hub");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.yaml"),
+        "version: 1\nfeedback:\n  endpoint: https://127.0.0.1:1\n",
+    )
+    .unwrap();
+    unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
+    let output = cli()
+        .args(["report", "rz-manual", "--result", "pass"])
+        .args(["--tester", "cli", "--notes", "manual check"])
+        .output()
+        .unwrap();
+    unsafe { std::env::remove_var("STREAM_HUB_DATA_DIR") };
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("\"preset\":\"rz-manual\""), "{stdout}");
+    assert!(stderr.contains("could not be forwarded"), "{stderr}");
+    assert!(
+        temp.path()
+            .join("stream-hub/reports/preset-tests.json")
+            .exists()
+    );
+}

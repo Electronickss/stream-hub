@@ -28,16 +28,19 @@ For mpv, placement args are:
 - `--screen=N` for the selected screen.
 - `--geometry=WxH+X+Y` for tiled placement.
 
-Window size is clamped to a usable range. Layout state is persisted in the OS app-data directory and restored on startup. VLC and browser launches use the default placement of the target player or OS.
+The shell detects the window backend from the GUI display handle. For mpv, the shell can query the player window ID over the JSON IPC socket and call the native Win32, AppKit, or Xlib placement API. Wayland and missing IPC details are recorded as manual placement with user guidance. VLC and browser launches use the default placement of the target player or OS.
+
+Window size is clamped to a usable range. Layout state is persisted in the OS app-data directory and restored on startup. Pop-out mode places each stream independently. External grid mode arranges the launched player windows into non-overlapping tiles; it does not embed video in the control window.
 
 ## GUI behavior
 
 The native shell is game-first:
 
 1. Refresh the schedule and source candidates.
-2. Pick a game.
+2. Pick a game, or start RedZone during the Sunday window when a healthy channel feed is available.
 3. The client selects and launches the best candidate automatically.
-4. The control window shows active windows, diagnostics, and human-test reporting.
+4. Choose pop-out or external grid layout and the target display.
+5. The control window shows active windows, diagnostics, placement status, and human-test reporting.
 
 End users never choose a raw stream URL.
 
@@ -51,3 +54,10 @@ End users never choose a raw stream URL.
 - `layout_state_persists_and_restores`
 - `play_auto_selects_and_reaps_fake_player`
 - `smoke_test_creates_os_state_without_network`
+- `mpv_window_id_parses_ipc_response`
+- `window_backend_kind_is_serialized`
+- `window_backend_is_detected_from_display_handle`
+- `native_placement_reports_backend_for_supported_platforms`
+- `wayland_placement_uses_manual_status`
+- `grid_bounds_and_manual_fallback_cover_all_active_streams`
+- `redzone_control_requires_window_and_healthy_candidate`

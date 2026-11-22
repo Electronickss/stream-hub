@@ -5,7 +5,7 @@
 - [x] 1.1 Create the Cargo workspace with `crates/stream-hub-core`, `crates/stream-hub-cli`, and the three shell crate directories, and verify `cargo metadata --no-deps` lists every member
 - [x] 1.2 Add the pinned core dependencies (`tokio`, `reqwest`, `serde`, `serde_yaml`, `csv`, `chrono`, `chrono-tz`, `dirs`) and verify `cargo build -p stream-hub-core` succeeds with no warnings
 - [x] 1.3 Add a `rust-toolchain.toml` and `.gitignore` for `target/` and local config, and verify a clean clone contains no build artifacts
-- [ ] 1.4 Document the required Rust version and the OpenSpec commands in `README.md`; OpenSpec CLI validation is blocked locally because `openspec` is not on `PATH`
+- [x] 1.4 Document the required Rust version and the OpenSpec commands in `README.md`; `openspec validate nfl-streams-client --strict` passes locally
 
 ## 2. Sport schedule core
 
@@ -28,6 +28,9 @@
 - [x] 3.8 Implement runtime aggregator discovery with bounded HTML fetch/parse and warnings for an unreachable aggregator — `discovery_health_checks_and_auto_selects`
 - [x] 3.9 Implement candidate health checks and score-based automatic selection — `discovery_health_checks_and_auto_selects`
 - [x] 3.10 Implement versioned human-test report persistence and operator forwarding — `human_test_report_persists_and_bias_selection`
+- [x] 3.11 Derive the Sunday afternoon RedZone window from loaded NFL games — `redzone_window_requires_sunday_afternoon`
+- [x] 3.12 Discover RedZone-labelled links only during that window and keep them separate from game candidates — `redzone_discovery_is_window_gated`, `redzone_candidates_survive_matching`
+- [x] 3.13 Accept manual `channel: redzone` source entries without game identifiers — `manual_redzone_entry_is_valid`
 
 ## 4. Stream playback core
 
@@ -35,22 +38,27 @@
 - [x] 4.2 Implement process launch with byte-for-byte URL passthrough and no shell interpolation — `build_command_passes_url_byte_for_byte`
 - [x] 4.3 Implement a child-process registry with per-stream stop and typed launch failures — `concurrent_players_can_be_stopped_individually`, `play_auto_selects_and_reaps_fake_player`
 - [x] 4.4 Document the player override syntax in `docs/playback.md`, and verify the documented template launches in the CLI shell — `placement_args_are_added_for_mpv`
+- [x] 4.5 Query mpv window handles over its JSON IPC socket without blocking playback on IPC failure — `mpv_window_id_parses_ipc_response`
+- [x] 4.6 Verify forwarding failures are non-fatal after a report is persisted locally — `report_forward_failure_remains_non_fatal`
 
 ## 5. CLI reference shell
 
 - [x] 5.1 Build `stream-hub-cli` commands to list games, list candidates, and auto-play the best candidate for a game — `play_auto_selects_and_reaps_fake_player`
 - [x] 5.2 Add CLI output for schedule fetch age, stale schedule state, and skipped source warnings — `conditional_get_uses_cache_and_reports_age`, `missing_source_shows_guidance_and_exits_cleanly`
 - [x] 5.3 Add an integration test that starts with no source file and shows the guidance message — `missing_source_shows_guidance_and_exits_cleanly`
+- [x] 5.4 Offer a RedZone start control only during the Sunday window with a healthy candidate — `redzone_control_requires_window_and_healthy_candidate`
 
 ## 6. Native shells and display handling
 
 - [x] 6.1 Create the shared winit/eframe control window with display enumeration and a visible game list — `smoke_test_creates_os_state_without_network`
-- [ ] 6.2 Native Win32 window placement is not implemented; player-side placement is covered by `placement_args_are_added_for_mpv`
-- [ ] 6.3 Native AppKit frame placement is not implemented; player-side placement is covered by `placement_args_are_added_for_mpv`
+- [x] 6.2 Native Win32 window placement uses the queried player window handle — `native_placement_reports_backend_for_supported_platforms`
+- [x] 6.3 Native AppKit frame placement uses the queried player window handle — `native_placement_reports_backend_for_supported_platforms`
 - [x] 6.4 Implement grid and pop-out layout state with a JSON record per stream — `layout_state_persists_and_restores`
 - [x] 6.5 Implement display-disconnect fallback to the primary display — `layout_math_and_disconnect_fallback`
-- [ ] 6.6 Wayland fallback is not implemented; display topology changes are reconciled but no manual-placement fallback state is reported
+- [x] 6.6 Wayland fallback records manual placement and shows user guidance — `wayland_placement_uses_manual_status`
 - [x] 6.7 Make the control window game-first with an advanced diagnostics view — `play_auto_selects_and_reaps_fake_player`
+- [x] 6.8 Arrange external player windows into grid tiles while retaining manual guidance when placement is unavailable — `grid_bounds_and_manual_fallback_cover_all_active_streams`
+- [x] 6.9 Detect the window backend from the GUI context and record it in serialized placement state — `window_backend_kind_is_serialized`, `window_backend_is_detected_from_display_handle`
 
 ## 7. Cross-platform CI and docs
 
@@ -62,7 +70,7 @@
 ## 8. Integration verification
 
 - [x] 8.1 Run an end-to-end CLI flow from a fixture schedule and source file through candidate selection to a fake player launch — `play_auto_selects_and_reaps_fake_player`
-- [ ] 8.2 Run `openspec validate nfl-streams-client --strict` and verify it reports no errors; blocked locally because `openspec` is not on `PATH`
+- [x] 8.2 Run `openspec validate nfl-streams-client --strict` and verify it reports no errors; passes locally
 - [x] 8.3 Re-read every spec requirement and confirm at least one passing test or observable shell behavior exists for each scenario; see regression coverage sections in `docs/`
 
 ## Bug regression ledger
@@ -71,6 +79,9 @@
 - Fake `mpv` PATH fixture reused `sleep`, which was not available on every runner; covered by `play_auto_selects_and_reaps_fake_player`.
 - Stable `game_id` precedence was not deterministic against fallback matching; covered by `precedence_is_deterministic`.
 - Clipboard/display-topology regressions were not found; layout fallback is covered by `layout_math_and_disconnect_fallback`.
+- Report forwarding failures aborted before the local report was preserved; covered by `report_forward_failure_remains_non_fatal`.
+- RedZone candidates were not represented as a channel and were dropped by game matching; covered by `redzone_discovery_is_window_gated` and `redzone_candidates_survive_matching`.
+- External-player grid placement had no backend-aware fallback; covered by `wayland_placement_uses_manual_status` and `grid_bounds_and_manual_fallback_cover_all_active_streams`.
 
 ## Workflow follow-up
 

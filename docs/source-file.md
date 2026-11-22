@@ -19,6 +19,15 @@ streams:
     player: mpv
 ```
 
+A manual RedZone entry uses a channel instead of game identifiers:
+
+```yaml
+  - id: manual-redzone
+    channel: redzone
+    url: REPLACE_WITH_STREAM_URL
+    label: NFL RedZone
+```
+
 `version` must be `1`.
 
 `defaults.priority` and `defaults.player` apply to entries that omit those fields.
@@ -27,6 +36,7 @@ Each stream supports:
 
 - `id`: required stable identifier.
 - `league`: defaults to `nfl`.
+- `channel`: optional channel identifier; `redzone` is currently supported and does not require game identifiers.
 - `game_id`: preferred game match.
 - `season`, `game_type`, `week`, `gameday`, `home`, `away`: fallback game match fields.
 - `url`: stream URL or `REPLACE_WITH_STREAM_URL`.
@@ -48,9 +58,9 @@ No real stream URLs are committed to this repository. Copy `examples/source.exam
 
 ## Presets and discovery
 
-Built-in presets are described in the CLI `presets` command. Runtime discovery probes enabled preset landing pages and extracts candidate links from discovered HTML. Discovery results are combined with manual entries, health checked, and ranked.
+Built-in presets are described in the CLI `presets` command. Runtime discovery probes enabled preset landing pages and extracts candidate links from discovered HTML. Discovery results are combined with manual entries, health checked, and ranked. RedZone-labelled links are discovered only inside the Sunday channel window and are matched as a channel rather than as a game.
 
-Preset test reports are stored in the OS data directory and can be forwarded to an operator HTTPS endpoint configured under `feedback.endpoint`. If no endpoint is configured, reports are printed for manual forwarding.
+Preset test reports are stored in the OS data directory and can be forwarded to an operator HTTPS endpoint configured under `feedback.endpoint`. If no endpoint is configured, reports are printed for manual forwarding. A forwarding failure is reported on stderr and does not discard the locally persisted report.
 
 ## Ranking
 
@@ -73,3 +83,7 @@ Candidates are ranked by:
 - `discovery_health_checks_and_auto_selects`
 - `human_test_report_persists_and_bias_selection`
 - `precedence_is_deterministic`
+- `redzone_discovery_is_window_gated`
+- `redzone_candidates_survive_matching`
+- `manual_redzone_entry_is_valid`
+- `report_forward_failure_remains_non_fatal`

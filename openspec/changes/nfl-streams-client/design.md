@@ -48,6 +48,8 @@ Alternative considered: M3U. Rejected because it carries too little schedule met
 
 A match index is built from the schedule per refresh. Entries resolve first by stable `game_id`, then by the `season`/`week`/team pair (including game type). Candidates are health-tested for allowed scheme, successful bounded HTTP response, and stable game association. Score is priority, human-test pass, health, then freshness; ties keep discovery order. The shell starts the top-ranked healthy candidate when a game is selected, while keeping the reason available for diagnostics and manual override.
 
+RedZone is modelled as a channel candidate instead of a game: its stable identifier is `NFL_REDZONE`, it bypasses game matching, and the shell exposes it only when the loaded schedule has Sunday regular-season games and the current Eastern time is inside the 13:00-20:00 window. Discovery recognizes RedZone labels on links from already-enabled aggregator presets; the client ships no RedZone URL and keeps any discovered URL in memory for the session. A source entry may also declare `channel: redzone` to supply a user-owned URL.
+
 ### 5. External player process management
 
 `std::process::Command` launches the configured player with the URL appended, with no shell interpolation by default. Detection checks mpv then VLC on `PATH`; a user command template takes precedence. The core owns a registry of launched child processes, supports stopping them individually, and reports launch errors as typed errors. URLs are passed through byte-for-byte.

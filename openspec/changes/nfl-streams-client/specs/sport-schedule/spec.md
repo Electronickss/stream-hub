@@ -44,3 +44,14 @@ Fetched schedule data MUST be cached locally, and the last successful cache MUST
 #### Scenario: No cache and no network
 - **WHEN** the dataset is unreachable and no cache exists
 - **THEN** the client reports that the schedule is unavailable and does not crash or invent games
+
+### Requirement: Sunday channel window
+The client MUST derive a Sunday afternoon channel window from the loaded NFL schedule and expose whether that window is active. The window MUST be inactive outside Sunday or when the loaded schedule has no Sunday regular-season games.
+
+#### Scenario: Sunday afternoon with games
+- **WHEN** the current Eastern time is between 13:00 and 20:00 on a Sunday with regular-season games
+- **THEN** the Sunday channel window is active
+
+#### Scenario: Outside the Sunday window
+- **WHEN** the current Eastern time is outside 13:00 to 20:00 on Sunday or the schedule has no Sunday regular-season games
+- **THEN** the Sunday channel window is inactive

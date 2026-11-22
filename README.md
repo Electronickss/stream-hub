@@ -1,6 +1,6 @@
 # stream-hub
 
-`stream-hub` is a game-first NFL streams client. It fetches the NFL schedule, discovers candidate streams from built-in presets and a local YAML source file, checks candidate health, and launches the best candidate in an allowed external player. End users choose a game; stream selection stays internal.
+`stream-hub` is a game-first NFL streams client. It fetches the NFL schedule, discovers candidate streams from built-in presets and a local YAML source file, checks candidate health, and launches the best candidate in an allowed external player. End users choose a game, or RedZone during the Sunday channel window; stream selection stays internal.
 
 ## Layout
 
@@ -30,7 +30,7 @@ cargo run -p stream-hub-linux
 cargo run -p stream-hub-windows
 ```
 
-The shell opens a control window. Pick a game, refresh sources, then start playback. Active windows and diagnostics are shown in the same control window. A human-test report can be submitted from the diagnostics area.
+The shell opens a control window. Pick a game, refresh sources, then start playback. Active player windows and diagnostics are shown in the same control window. Pop-out mode places each external player independently; external grid mode tiles the player windows. A human-test report can be submitted from the diagnostics area, and forwarding failures do not discard the local report.
 
 Run the CLI reference shell:
 
@@ -64,9 +64,9 @@ The default config is written to `config.yaml` on first run. Set `source.path` t
 
 ## Documentation
 
-- `docs/schedule.md`: schedule fetching, caching, and local CSV behavior.
-- `docs/source-file.md`: local YAML source schema and validation rules.
-- `docs/playback.md`: player allowlist, process handling, and multi-display placement.
+- `docs/schedule.md`: schedule fetching, caching, local CSV behavior, and the RedZone time window.
+- `docs/source-file.md`: local YAML source schema, channel entries, and validation rules.
+- `docs/playback.md`: player allowlist, process handling, and native multi-display placement.
 - `examples/source.example.yaml`: safe schema example with placeholder-only stream URLs.
 
 ## Verification
@@ -75,8 +75,9 @@ The default config is written to `config.yaml` on first run. Set `source.path` t
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+bash scripts/verify-audit.sh
 cargo deny check
-cargo audit
+openspec validate nfl-streams-client --strict
 git diff --check
 ```
 

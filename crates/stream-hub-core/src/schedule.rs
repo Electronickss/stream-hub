@@ -2,7 +2,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc, Weekday};
 use chrono_tz::America::New_York;
 use chrono_tz::Tz;
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
@@ -76,6 +76,38 @@ impl Game {
             away: self.away_team.clone(),
         }
     }
+}
+
+pub fn redzone_window_active(games: &[Game], now: DateTime<Utc>) -> bool {
+    let eastern = now.with_timezone(&New_York);
+    if eastern.weekday() != Weekday::Sun {
+        return false;
+    }
+    let date = eastern.date_naive();
+    let (Some(start_time), Some(end_time)) = (
+        NaiveTime::from_hms_opt(13, 0, 0),
+        NaiveTime::from_hms_opt(20, 0, 0),
+    ) else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (
+        date.and_time(start_time)
+            .and_local_timezone(New_York)
+            .single(),
+        date.and_time(end_time)
+            .and_local_timezone(New_York)
+            .single(),
+    ) else {
+        return false;
+    };
+    if eastern < start || eastern >= end {
+        return false;
+    }
+    games.iter().any(|game| {
+        game.league.eq_ignore_ascii_case("nfl")
+            && game.game_type.eq_ignore_ascii_case("REG")
+            && game.gameday == date
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

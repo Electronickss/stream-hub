@@ -6,7 +6,7 @@ use chrono_tz::US::Pacific;
 use stream_hub_core::config::{self, PlayerCommand, PlayerConfig, ScheduleConfig, SourceConfig};
 use stream_hub_core::discovery::{self, DiscoveryHttpClient, DiscoveryHttpResponse};
 use stream_hub_core::layout::{
-    self, Display, LayoutMode, LayoutRecord, LayoutState, PlacementStatus,
+    self, Display, LayoutMode, LayoutRecord, LayoutState, PlacementStatus, Rect, WindowBackendKind,
 };
 use stream_hub_core::playback::{self, LaunchRequest, PlayerManager};
 use stream_hub_core::reports::{self, PresetTestReport, TestResult};
@@ -275,7 +275,7 @@ fn malformed_entries_are_skipped_with_actionable_warnings() {
 fn example_source_file_matches_schema() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/source.example.yaml");
     let load = source::load_file(&path, &SourceConfig::default()).unwrap();
-    assert_eq!(load.candidates.len(), 2);
+    assert_eq!(load.candidates.len(), 3);
     assert!(load.warnings.is_empty());
     assert!(
         load.candidates
@@ -431,6 +431,7 @@ fn human_test_report_persists_and_bias_selection() {
     let mut candidates = vec![stream_hub_core::source::Candidate {
         id: "sportsurge-001".into(),
         game_id: "2024_01_KC_BAL".into(),
+        channel: None,
         fallback_key: None,
         url: "https://example.invalid/watch".into(),
         label: "example".into(),
@@ -609,18 +610,283 @@ fn layout_math_and_disconnect_fallback() {
                 mode: LayoutMode::PopOut,
                 display_id: "secondary".into(),
                 tile: None,
+                placement: None,
             },
             LayoutRecord {
                 stream_id: "two".into(),
                 mode: LayoutMode::Grid,
                 display_id: "primary".into(),
                 tile: Some(0),
+                placement: None,
             },
         ],
     };
     let resolved = layout::resolve_disconnects(&state, std::slice::from_ref(&primary));
     assert_eq!(resolved.records[0].display_id, "primary");
     assert_eq!(resolved.records[1].display_id, "primary");
+}
+
+#[test]
+fn window_backend_kind_is_serialized() {
+    let state = LayoutState {
+        version: layout::LAYOUT_VERSION,
+        records: vec![LayoutRecord {
+            stream_id: "one".into(),
+            mode: LayoutMode::PopOut,
+            display_id: "display-a".into(),
+            tile: None,
+            placement: Some(layout::manual_placement(
+                WindowBackendKind::Wayland,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 640,
+                    height: 360,
+                },
+                "place manually",
+            )),
+        }],
+    };
+    let json = serde_json::to_string(&state).unwrap();
+    assert!(json.contains("\"backend\":\"Wayland\""));
+    assert_eq!(serde_json::from_str::<LayoutState>(&json).unwrap(), state);
+}
+
+#[test]
+fn native_placement_reports_backend_for_supported_platforms() {
+    let rect = Rect {
+        x: 10,
+        y: 20,
+        width: 640,
+        height: 360,
+    };
+    for backend in [
+        WindowBackendKind::Win32,
+        WindowBackendKind::AppKit,
+        WindowBackendKind::X11,
+    ] {
+        let placement = layout::native_placement(backend, rect, None);
+        assert_eq!(placement.status, PlacementStatus::Attempted);
+        assert_eq!(placement.backend, backend);
+        assert_eq!(placement.requested, rect);
+    }
+}
+
+#[test]
+fn wayland_placement_uses_manual_status() {
+    let placement = layout::manual_placement(
+        WindowBackendKind::Wayland,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+        "move the player window yourself",
+    );
+    assert_eq!(placement.status, PlacementStatus::Manual);
+    assert_eq!(placement.backend, WindowBackendKind::Wayland);
+    assert!(placement.reason.unwrap().contains("player window"));
+}
+
+#[test]
+fn grid_bounds_and_manual_fallback_cover_all_active_streams() {
+    let display = Display {
+        id: "primary".into(),
+        name: "Primary".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        primary: true,
+    };
+    let tiles = layout::grid_bounds(display.bounds(), 4);
+    assert_eq!(tiles.len(), 4);
+    for (left_index, left) in tiles.iter().enumerate() {
+        assert!(display.contains(*left));
+        for right in tiles.iter().skip(left_index + 1) {
+            assert!(
+                left.x.saturating_add(left.width as i32) <= right.x
+                    || right.x.saturating_add(right.width as i32) <= left.x
+                    || left.y.saturating_add(left.height as i32) <= right.y
+                    || right.y.saturating_add(right.height as i32) <= left.y
+            );
+        }
+    }
+    let placements: Vec<_> = tiles
+        .into_iter()
+        .map(|tile| {
+            layout::manual_placement(
+                WindowBackendKind::Wayland,
+                tile,
+                "place this window manually",
+            )
+        })
+        .collect();
+    assert_eq!(placements.len(), 4);
+    assert!(
+        placements
+            .iter()
+            .all(|placement| placement.status == PlacementStatus::Manual)
+    );
+}
+
+#[test]
+fn redzone_window_requires_sunday_afternoon() {
+    let games = sample_games();
+    assert!(schedule::redzone_window_active(
+        &games,
+        Utc.with_ymd_and_hms(2024, 9, 8, 18, 0, 0).unwrap()
+    ));
+    assert!(!schedule::redzone_window_active(
+        &games,
+        Utc.with_ymd_and_hms(2024, 9, 8, 12, 0, 0).unwrap()
+    ));
+    assert!(!schedule::redzone_window_active(
+        &games,
+        Utc.with_ymd_and_hms(2024, 9, 9, 18, 0, 0).unwrap()
+    ));
+    assert!(!schedule::redzone_window_active(
+        &[],
+        Utc.with_ymd_and_hms(2024, 9, 8, 18, 0, 0).unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn redzone_discovery_is_window_gated() {
+    let games = sample_games();
+    let html = r#"<a href="https://example.invalid/redzone" title="NFL RedZone">RedZone</a>"#;
+    let mut client = FakeDiscoveryClient::default();
+    client.responses.insert(
+        "https://v2.sportsurge.net/live-sports/".into(),
+        response(200, html),
+    );
+    client.responses.insert(
+        "https://example.invalid/redzone".into(),
+        response(200, "ok"),
+    );
+    let presets = vec![discovery::SourcePreset::sportsurge()];
+    let active = discovery::discover_at(
+        &presets,
+        &games,
+        &client,
+        1024 * 1024,
+        Utc.with_ymd_and_hms(2024, 9, 8, 18, 0, 0).unwrap(),
+    )
+    .await;
+    assert_eq!(active.candidates.len(), 1);
+    assert_eq!(
+        active.candidates[0].channel,
+        Some(stream_hub_core::source::ChannelKind::RedZone)
+    );
+    assert_eq!(
+        active.candidates[0].game_id,
+        stream_hub_core::source::REDZONE_GAME_ID
+    );
+    let inactive = discovery::discover_at(
+        &presets,
+        &games,
+        &client,
+        1024 * 1024,
+        Utc.with_ymd_and_hms(2024, 9, 9, 18, 0, 0).unwrap(),
+    )
+    .await;
+    assert!(inactive.candidates.is_empty());
+}
+
+#[test]
+fn redzone_candidates_survive_matching() {
+    let candidate = stream_hub_core::source::Candidate {
+        id: "redzone-001".into(),
+        game_id: stream_hub_core::source::REDZONE_GAME_ID.into(),
+        channel: Some(stream_hub_core::source::ChannelKind::RedZone),
+        fallback_key: None,
+        url: "https://example.invalid/redzone".into(),
+        label: "NFL RedZone".into(),
+        source_id: "redzone-001".into(),
+        order: 0,
+        priority: 10,
+        player: None,
+        origin: stream_hub_core::source::CandidateOrigin::Discovered {
+            preset: "sportsurge".into(),
+        },
+        health: stream_hub_core::source::CandidateHealth::Healthy,
+        human_pass: false,
+        discovered_at: None,
+        reason: "discovered RedZone".into(),
+        playable: true,
+    };
+    let mut warnings = Vec::new();
+    let matched = source::match_candidates(vec![candidate], &sample_games(), &mut warnings);
+    assert_eq!(matched.len(), 1);
+    assert!(warnings.is_empty());
+    assert_eq!(matched[0].game_id, stream_hub_core::source::REDZONE_GAME_ID);
+}
+
+#[test]
+fn manual_redzone_entry_is_valid() {
+    let yaml = "version: 1\nstreams:\n  - id: rz-manual\n    channel: redzone\n    url: https://example.invalid/redzone\n";
+    let loaded = source::parse_str(
+        yaml,
+        std::path::Path::new("test-source.yaml"),
+        &SourceConfig::default(),
+    )
+    .unwrap();
+    assert!(loaded.warnings.is_empty());
+    assert_eq!(loaded.candidates.len(), 1);
+    assert_eq!(
+        loaded.candidates[0].channel,
+        Some(stream_hub_core::source::ChannelKind::RedZone)
+    );
+    assert_eq!(
+        loaded.candidates[0].game_id,
+        stream_hub_core::source::REDZONE_GAME_ID
+    );
+}
+
+#[test]
+fn config_errors_are_actionable() {
+    let _guard = ENV_LOCK.blocking_lock();
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    fs::create_dir_all(config::config_dir()).unwrap();
+    fs::write(config::config_path(), "version: 99\n").unwrap();
+    let error = config::load().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported configuration version")
+    );
+    fs::write(
+        config::config_path(),
+        "version: 1\nfeedback:\n  endpoint: http://operator.invalid\n",
+    )
+    .unwrap();
+    let error = config::load().unwrap_err();
+    assert!(error.to_string().contains("https"));
+    clear_data_root();
+}
+
+#[tokio::test]
+async fn launch_error_is_typed_without_player() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let original_path = std::env::var_os("PATH");
+    unsafe { std::env::set_var("PATH", temp.path()) };
+    let manager = PlayerManager::new(PlayerConfig::default());
+    let error = manager
+        .launch(LaunchRequest::new(
+            "game-one",
+            "https://example.invalid/watch",
+        ))
+        .unwrap_err();
+    unsafe {
+        match original_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+    assert!(error.to_string().contains("no supported player"));
 }
 
 #[test]
@@ -636,12 +902,14 @@ fn layout_state_persists_and_restores() {
                 mode: LayoutMode::PopOut,
                 display_id: "display-a".into(),
                 tile: None,
+                placement: None,
             },
             LayoutRecord {
                 stream_id: "two".into(),
                 mode: LayoutMode::PopOut,
                 display_id: "display-b".into(),
                 tile: None,
+                placement: None,
             },
         ],
     };

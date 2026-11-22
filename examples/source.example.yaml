@@ -20,3 +20,8 @@ streams:
     url: REPLACE_WITH_STREAM_URL
     label: KC at BAL fallback
     priority: 5
+  - id: example-redzone
+    channel: redzone
+    url: REPLACE_WITH_STREAM_URL
+    label: NFL RedZone
+    priority: 8
