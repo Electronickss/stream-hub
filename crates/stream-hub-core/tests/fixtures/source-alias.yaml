@@ -1,0 +1,8 @@
+version: 1
+defaults: &defaults
+  priority: 5
+streams:
+  - id: alias-entry
+    game_id: "2024_01_KC_BAL"
+    url: REPLACE_WITH_STREAM_URL
+    <<: *defaults

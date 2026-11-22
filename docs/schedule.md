@@ -1,0 +1,62 @@
+# Schedule behavior
+
+The client fetches the nflverse schedules CSV by default. The schedule is parsed into games with a stable `game_id`, season, game type, week, gameday, kickoff time, and home/away teams.
+
+## Fetching and caching
+
+- Requests use the configured timeout and response byte limit.
+- `ETag` and `If-Modified-Since` are used for conditional requests.
+- A fresh cache hit avoids re-parsing the full schedule when the server reports no change.
+- If the network fails and a cached snapshot exists, the cached snapshot is served as stale with a visible warning.
+- If the network fails and no usable cache exists, the CLI and shell surface a typed error.
+
+Configuration keys under `schedule`:
+
+```yaml
+schedule:
+  max_staleness_hours: 48
+  timeout_seconds: 15
+  max_response_bytes: 16777216
+```
+
+## Local CSV input
+
+Use `--schedule-file` with the CLI to parse a local nflverse-style CSV. Required columns are:
+
+- `league`
+- `season`
+- `game_type`
+- `week`
+- `gameday`
+- `gametime`
+- `home_team`
+- `away_team`
+- `game_id`
+
+`gametime` is interpreted in Eastern time, including DST rules, and stored as UTC. Missing or invalid required values produce typed errors with the affected field and row.
+
+## Game matching
+
+Streams match games in this order:
+
+1. Exact `game_id`.
+2. Fallback key: league, season, game type, week, gameday, home team, and away team.
+
+A stable `game_id` wins over the fallback key. Fallback-key collisions are reported and skipped rather than guessed.
+
+## Time windows
+
+The shell's game list uses local gameday boundaries. Kickoff times are converted from Eastern time to the configured zone with `chrono-tz`.
+
+## Regression coverage
+
+- `schedule_fixture_maps_nflverse_columns`
+- `eastern_kickoff_converts_to_local_zone`
+- `sunday_window_uses_local_date_boundaries`
+- `nonexistent_dst_time_is_typed_error`
+- `missing_gametime_is_typed_error`
+- `conditional_get_uses_cache_and_reports_age`
+- `stale_cache_is_served_when_source_fails`
+- `no_cache_and_no_network_is_error`
+- `oversized_response_is_bounded`
+- `matching_supports_stable_id_fallback_and_collisions`

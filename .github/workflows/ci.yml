@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install dependency audit tools
+        if: matrix.os == 'ubuntu-latest'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run tests
+        run: cargo test --workspace
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify audit gate
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/verify-audit.sh
+      - name: Verify dependency policy
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo deny check
+      - name: macOS shell smoke test
+        if: matrix.os == 'macos-latest'
+        run: cargo run -p stream-hub-macos -- --smoke-test
+      - name: Linux shell smoke test
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo run -p stream-hub-linux -- --smoke-test
+      - name: Windows shell smoke test
+        if: matrix.os == 'windows-latest'
+        run: cargo run -p stream-hub-windows -- --smoke-test

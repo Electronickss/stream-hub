@@ -40,3 +40,58 @@ The distributed client MUST NOT contain any stream URLs; all playable entries MU
 #### Scenario: Fresh install
 - **WHEN** the client is installed with no source file present
 - **THEN** it offers no stream candidates and explains how to create one
+
+### Requirement: Built-in source presets
+The client MUST ship selectable presets for known aggregator landing pages. A preset MUST provide guidance and a starter source file with a non-URL sentinel; it MUST NOT provide or infer a playable stream URL.
+
+#### Scenario: Select an aggregator preset
+- **WHEN** the user selects the `sportsurge` or `nflbite` preset
+- **THEN** the client shows the aggregator name, opens its landing page on request, and writes a starter source file whose entries contain `REPLACE_WITH_STREAM_URL`
+
+#### Scenario: Preset is not a stream source
+- **WHEN** a preset is selected without any user-supplied URLs
+- **THEN** the client offers no playable candidates and explains that URLs must be copied from the landing page into the source file
+
+### Requirement: Human-tested preset reporting
+The client MUST let a user record a human pass/fail test for a preset, persist the result in versioned state, and forward pass results to a configured operator endpoint when one is set.
+
+#### Scenario: Forward a passing test
+- **WHEN** a user records a passing human test for a preset and an operator endpoint is configured
+- **THEN** the client persists the report, sends the preset id and result to that endpoint over HTTPS, and reports delivery success or failure without terminating
+
+#### Scenario: No operator endpoint
+- **WHEN** a user records a test and no operator endpoint is configured
+- **THEN** the client persists the report and prints it for manual forwarding without attempting a network request
+
+### Requirement: Runtime aggregator discovery
+The client MUST fetch configured aggregator landing pages at runtime, extract candidate stream links, and associate those links with scheduled games. Extracted URLs MUST NOT be written to the repository, fixtures, docs, or tests.
+
+#### Scenario: Discover from two aggregators
+- **WHEN** both the `sportsurge` and `nflbite` presets are enabled
+- **THEN** the client fetches both landing pages, merges their candidates, and groups the results by game without storing any URL on disk in source control
+
+#### Scenario: Unreachable aggregator
+- **WHEN** one aggregator cannot be reached
+- **THEN** candidates from the other aggregator remain usable and the failure is reported as a warning
+
+### Requirement: Candidate health testing
+Before selection, the client MUST test each discovered candidate for an allowed scheme, a successful HTTP response within bounds, and a stable game association. Unhealthy candidates MUST be excluded from automatic selection.
+
+#### Scenario: Unhealthy candidate skipped
+- **WHEN** one discovered candidate returns a non-success status and another returns success for the same game
+- **THEN** only the successful candidate is eligible for automatic selection
+
+#### Scenario: Disallowed scheme skipped
+- **WHEN** a landing page contains a candidate with a non-http(s) scheme
+- **THEN** the client ignores it and records a diagnostic without launching a player
+
+### Requirement: Automatic stream selection
+When a user chooses a game, the client MUST choose the highest-ranked healthy candidate automatically and start playback without asking the user to pick a stream. The chosen candidate and its ranking reason MUST remain available for diagnostics and manual override.
+
+#### Scenario: Auto-select for a game
+- **WHEN** a user selects a game with several healthy candidates
+- **THEN** the client starts the top-ranked candidate and reports the game, chosen candidate, and reason
+
+#### Scenario: No healthy candidate
+- **WHEN** a game has no healthy candidate
+- **THEN** the client reports that no stream is available for that game and leaves the application running

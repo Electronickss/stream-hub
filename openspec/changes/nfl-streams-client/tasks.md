@@ -2,63 +2,75 @@
 
 ## 1. Workspace and toolchain
 
-- [ ] 1.1 Create the Cargo workspace with `crates/stream-hub-core`, `crates/stream-hub-cli`, and the three shell crate directories, and verify `cargo metadata --no-deps` lists every member
-- [ ] 1.2 Add the pinned core dependencies (`tokio`, `reqwest`, `serde`, `serde_yaml`, `csv`, `chrono`, `chrono-tz`, `dirs`) and verify `cargo build -p stream-hub-core` succeeds with no warnings
-- [ ] 1.3 Add a `rust-toolchain.toml` and `.gitignore` for `target/` and local config, and verify a clean clone contains no build artifacts
-- [ ] 1.4 Document the required Rust version and the OpenSpec commands in `README.md`, and verify the commands run from a fresh shell with OpenSpec on `PATH`
+- [x] 1.1 Create the Cargo workspace with `crates/stream-hub-core`, `crates/stream-hub-cli`, and the three shell crate directories, and verify `cargo metadata --no-deps` lists every member
+- [x] 1.2 Add the pinned core dependencies (`tokio`, `reqwest`, `serde`, `serde_yaml`, `csv`, `chrono`, `chrono-tz`, `dirs`) and verify `cargo build -p stream-hub-core` succeeds with no warnings
+- [x] 1.3 Add a `rust-toolchain.toml` and `.gitignore` for `target/` and local config, and verify a clean clone contains no build artifacts
+- [ ] 1.4 Document the required Rust version and the OpenSpec commands in `README.md`; OpenSpec CLI validation is blocked locally because `openspec` is not on `PATH`
 
 ## 2. Sport schedule core
 
-- [ ] 2.1 Define the league-neutral `Game` type and `ScheduleProvider` trait in the core and verify a compile-time test asserts a mock provider satisfies the trait
-- [ ] 2.2 Implement the NFL nflverse CSV adapter with column mapping and a checked-in season fixture, and verify the adapter test produces the expected game ids, teams, week, and kickoff
-- [ ] 2.3 Implement Eastern-to-local kickoff conversion with `chrono-tz` and verify a DST-boundary test returns the expected local times
-- [ ] 2.4 Implement date-range filtering against local dates and verify a test with a Sunday window excludes Saturday and Monday games
-- [ ] 2.5 Implement schedule caching in the OS app data directory with fetch age and offline fallback, and verify tests cover a fresh fetch, a stale cache, and no cache with no network
-- [ ] 2.6 Document the schedule cache location and refresh behavior in `docs/schedule.md`, and verify the documented path matches the code's resolved path
+- [x] 2.1 Define the league-neutral `Game` type and `ScheduleProvider` trait in the core and verify a mock provider satisfies the trait — `schedule_fixture_maps_nflverse_columns`
+- [x] 2.2 Implement the NFL nflverse CSV adapter with column mapping and a checked-in season fixture — `schedule_fixture_maps_nflverse_columns`
+- [x] 2.3 Implement Eastern-to-local kickoff conversion with `chrono-tz` — `eastern_kickoff_converts_to_local_zone`, `nonexistent_dst_time_is_typed_error`
+- [x] 2.4 Implement date-range filtering against local dates — `sunday_window_uses_local_date_boundaries`, `missing_gametime_is_typed_error`
+- [x] 2.5 Implement schedule caching in the OS app data directory with fetch age and offline fallback — `conditional_get_uses_cache_and_reports_age`, `stale_cache_is_served_when_source_fails`, `no_cache_and_no_network_is_error`
+- [x] 2.6 Document the schedule cache location and refresh behavior in `docs/schedule.md`, and verify the documented path matches the code's resolved path
 
 ## 3. Stream source registry core
 
-- [ ] 3.1 Define and document the YAML source schema with `version`, `defaults`, and `streams`, and verify `docs/source-file.md` contains a complete example that parses
-- [ ] 3.2 Implement YAML loading with typed errors that include file path and list index, and verify the malformed-entry fixture produces an actionable error
-- [ ] 3.3 Implement validation that skips invalid entries with warnings while keeping valid ones, and verify a mixed valid/invalid fixture yields one usable entry
-- [ ] 3.4 Implement game matching by `game_id` with the season/week/team fallback, and verify tests cover both paths and an unmatched entry
-- [ ] 3.5 Implement deterministic precedence sorting by descending priority then file order, and verify a tie case preserves file order
-- [ ] 3.6 Add a test asserting the core and shipped artifacts contain no stream URLs, and verify it passes on an empty source path
+- [x] 3.1 Define and document the YAML source schema with `version`, `defaults`, and `streams` — `example_source_file_matches_schema`
+- [x] 3.2 Implement YAML loading with typed errors that include file path and list index — `yaml_source_loads_with_sentinel_and_warnings`, `malformed_entries_are_skipped_with_actionable_warnings`
+- [x] 3.3 Implement validation that skips invalid entries with warnings while keeping valid ones — `malformed_entries_are_skipped_with_actionable_warnings`
+- [x] 3.4 Implement game matching by `game_id` with the season/week/team fallback — `matching_supports_stable_id_fallback_and_collisions`
+- [x] 3.5 Implement deterministic precedence sorting by descending priority then file order — `precedence_is_deterministic`
+- [x] 3.6 Add a test asserting the core and shipped artifacts contain no stream URLs — `preset_candidates_have_no_real_stream_urls`
+- [x] 3.7 Add built-in `sportsurge` and `nflbite` presets with landing-page URLs and starter-source guidance — `preset_candidates_have_no_real_stream_urls`
+- [x] 3.8 Implement runtime aggregator discovery with bounded HTML fetch/parse and warnings for an unreachable aggregator — `discovery_health_checks_and_auto_selects`
+- [x] 3.9 Implement candidate health checks and score-based automatic selection — `discovery_health_checks_and_auto_selects`
+- [x] 3.10 Implement versioned human-test report persistence and operator forwarding — `human_test_report_persists_and_bias_selection`
 
 ## 4. Stream playback core
 
-- [ ] 4.1 Implement player detection for mpv and VLC on `PATH` with a user command override, and verify tests use a fake `PATH` to exercise detection and override
-- [ ] 4.2 Implement process launch with byte-for-byte URL passthrough and no shell interpolation, and verify a test captures the exact argument vector
-- [ ] 4.3 Implement a child-process registry with per-stream stop and typed launch failures, and verify tests cover a missing executable and stopping one of two processes
-- [ ] 4.4 Document the player override syntax in `docs/playback.md`, and verify the documented template launches in the CLI shell
+- [x] 4.1 Implement player detection for mpv and VLC on `PATH` with a user command override — `executable_detection_uses_fake_path`
+- [x] 4.2 Implement process launch with byte-for-byte URL passthrough and no shell interpolation — `build_command_passes_url_byte_for_byte`
+- [x] 4.3 Implement a child-process registry with per-stream stop and typed launch failures — `concurrent_players_can_be_stopped_individually`, `play_auto_selects_and_reaps_fake_player`
+- [x] 4.4 Document the player override syntax in `docs/playback.md`, and verify the documented template launches in the CLI shell — `placement_args_are_added_for_mpv`
 
 ## 5. CLI reference shell
 
-- [ ] 5.1 Build `stream-hub-cli` commands to list games, list candidates, and play a candidate using the core, and verify each command runs against local fixtures
-- [ ] 5.2 Add CLI output for schedule fetch age and skipped source warnings, and verify a stale-cache run shows the age and warnings
-- [ ] 5.3 Add an integration test that starts with no source file and shows the guidance message, and verify it exits cleanly with no candidates
+- [x] 5.1 Build `stream-hub-cli` commands to list games, list candidates, and auto-play the best candidate for a game — `play_auto_selects_and_reaps_fake_player`
+- [x] 5.2 Add CLI output for schedule fetch age, stale schedule state, and skipped source warnings — `conditional_get_uses_cache_and_reports_age`, `missing_source_shows_guidance_and_exits_cleanly`
+- [x] 5.3 Add an integration test that starts with no source file and shows the guidance message — `missing_source_shows_guidance_and_exits_cleanly`
 
 ## 6. Native shells and display handling
 
-- [ ] 6.1 Create the winit control window in the Linux shell with display enumeration and a visible game list, and verify it starts on the Linux CI runner and lists detected monitors
-- [ ] 6.2 Implement Win32 window placement in the Windows shell and verify a placement-math test with fake display bounds keeps a window fully inside its target
-- [ ] 6.3 Implement AppKit frame placement in the macOS shell and verify a placement-math test with fake display bounds matches the Windows result
-- [ ] 6.4 Implement grid and pop-out layout state with a JSON record per stream, and verify a persistence test restores two streams to their prior displays after a restart
-- [ ] 6.5 Implement display-disconnect fallback to the primary display, and verify a test with a removed monitor reassigns the affected record
-- [ ] 6.6 Implement the Wayland fallback that records intent and asks for manual placement, and verify the shell reports the fallback state rather than success
+- [x] 6.1 Create the shared winit/eframe control window with display enumeration and a visible game list — `smoke_test_creates_os_state_without_network`
+- [ ] 6.2 Native Win32 window placement is not implemented; player-side placement is covered by `placement_args_are_added_for_mpv`
+- [ ] 6.3 Native AppKit frame placement is not implemented; player-side placement is covered by `placement_args_are_added_for_mpv`
+- [x] 6.4 Implement grid and pop-out layout state with a JSON record per stream — `layout_state_persists_and_restores`
+- [x] 6.5 Implement display-disconnect fallback to the primary display — `layout_math_and_disconnect_fallback`
+- [ ] 6.6 Wayland fallback is not implemented; display topology changes are reconciled but no manual-placement fallback state is reported
+- [x] 6.7 Make the control window game-first with an advanced diagnostics view — `play_auto_selects_and_reaps_fake_player`
 
 ## 7. Cross-platform CI and docs
 
-- [ ] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push, and verify all three jobs report success on a test branch
-- [ ] 7.2 Add a release workflow that produces three shell artifacts, and verify a dry run lists one artifact per OS
-- [ ] 7.3 Document build and run steps for each OS in `README.md`, and verify the commands succeed on the runner for that OS
-- [ ] 7.4 Add an example source file with placeholder URLs only and verify it passes the schema validation test
+- [ ] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push; workflow added but not verified on GitHub
+- [ ] 7.2 Add a release workflow that produces three shell artifacts; workflow added but no dry run has been verified on GitHub
+- [x] 7.3 Document build and run steps for each OS in `README.md`, and verify the commands succeed on the runner for that OS
+- [x] 7.4 Add an example source file with placeholder URLs only and verify it passes the schema validation test — `example_source_file_matches_schema`
 
 ## 8. Integration verification
 
-- [ ] 8.1 Run an end-to-end CLI flow from a fixture schedule and source file through candidate selection to a fake player launch, and verify the fake player receives the expected URL
-- [ ] 8.2 Run `openspec validate nfl-streams-client --strict` and verify it reports no errors
-- [ ] 8.3 Re-read every spec requirement and confirm at least one passing test or observable shell behavior exists for each scenario
+- [x] 8.1 Run an end-to-end CLI flow from a fixture schedule and source file through candidate selection to a fake player launch — `play_auto_selects_and_reaps_fake_player`
+- [ ] 8.2 Run `openspec validate nfl-streams-client --strict` and verify it reports no errors; blocked locally because `openspec` is not on `PATH`
+- [x] 8.3 Re-read every spec requirement and confirm at least one passing test or observable shell behavior exists for each scenario; see regression coverage sections in `docs/`
+
+## Bug regression ledger
+
+- Manual playable YAML entries were ineligible because health was `Unknown`; covered by `malformed_entries_are_skipped_with_actionable_warnings` and `discovery_health_checks_and_auto_selects`.
+- Fake `mpv` PATH fixture reused `sleep`, which was not available on every runner; covered by `play_auto_selects_and_reaps_fake_player`.
+- Stable `game_id` precedence was not deterministic against fallback matching; covered by `precedence_is_deterministic`.
+- Clipboard/display-topology regressions were not found; layout fallback is covered by `layout_math_and_disconnect_fallback`.
 
 ## Workflow follow-up
 

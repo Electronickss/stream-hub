@@ -27,6 +27,10 @@ Each shell MUST store configuration, cache, and logs in the user-appropriate app
 - **WHEN** the client runs for the first time on any supported OS
 - **THEN** it creates its configuration and cache files under that OS's application data directory and nowhere in the install directory
 
+#### Scenario: Human-test reports use the OS location
+- **WHEN** a user records a preset human-test result
+- **THEN** the report is persisted under that OS's application data directory alongside configuration and cache files
+
 ### Requirement: No external language runtime
 Core behavior MUST NOT require an R or Python installation at runtime.
 

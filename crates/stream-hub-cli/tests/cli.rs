@@ -1,0 +1,93 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_stream-hub-cli"))
+}
+
+#[test]
+fn version_flag_reports_crate_version() {
+    let output = cli().arg("--version").output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("0.1.0"));
+}
+
+#[test]
+fn missing_source_shows_guidance_and_exits_cleanly() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
+    let output = cli()
+        .args(["--schedule-file", fixture("schedule.csv").to_str().unwrap()])
+        .args(["--offline", "candidates", "2024_01_KC_BAL"])
+        .output()
+        .unwrap();
+    unsafe { std::env::remove_var("STREAM_HUB_DATA_DIR") };
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no source file configured"), "{stderr}");
+}
+
+#[test]
+fn play_auto_selects_and_reaps_fake_player() {
+    if cfg!(windows) {
+        return;
+    }
+    let _guard = ENV_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let player = temp.path().join("mpv");
+    fs::write(&player, "#!/bin/sh\n/bin/sleep 10\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&player, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let original_path = std::env::var_os("PATH");
+    let test_path = match &original_path {
+        Some(path) => format!("{}:{}", temp.path().display(), path.to_string_lossy()),
+        None => temp.path().display().to_string(),
+    };
+    unsafe {
+        std::env::set_var("STREAM_HUB_DATA_DIR", temp.path());
+        std::env::set_var("PATH", &test_path);
+    }
+    let output = cli()
+        .args(["--schedule-file", fixture("schedule.csv").to_str().unwrap()])
+        .args(["--source-file", fixture("source.yaml").to_str().unwrap()])
+        .args(["--offline", "play", "2024_01_KC_BAL", "--once"])
+        .output()
+        .unwrap();
+    unsafe {
+        std::env::remove_var("STREAM_HUB_DATA_DIR");
+        match original_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("playing 2024_01_KC_BAL via playable-source"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("player stopped and reaped"), "{stdout}");
+    assert!(
+        stdout.contains("https://example.invalid/watch?game=kc-bal&quality=high"),
+        "{stdout}"
+    );
+}

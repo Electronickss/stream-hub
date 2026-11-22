@@ -47,3 +47,14 @@ When a display is disconnected, windows assigned to it MUST be moved to a remain
 #### Scenario: Unplug a monitor
 - **WHEN** a display hosting a pop-out window is disconnected
 - **THEN** that window is moved to the primary display and remains visible
+
+### Requirement: Game-first control window
+The control window MUST present the scheduled games as the primary choice. Selecting a game MUST start the best healthy discovered stream for that game without requiring the user to choose a stream or URL.
+
+#### Scenario: Watch a game
+- **WHEN** a user clicks a game in the control window
+- **THEN** the client starts the top-ranked healthy candidate in a player window and shows which game that window belongs to
+
+#### Scenario: No candidate for a game
+- **WHEN** a user clicks a game with no healthy candidate
+- **THEN** the control window shows an actionable message and keeps all other games playable

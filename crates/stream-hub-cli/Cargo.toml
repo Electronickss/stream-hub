@@ -1,0 +1,19 @@
+[package]
+name = "stream-hub-cli"
+description = "Headless reference shell for stream-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+stream-hub-core = { path = "../stream-hub-core" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+clap = { version = "4", features = ["derive"] }
+chrono = "0.4"
+chrono-tz = "0.10"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

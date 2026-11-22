@@ -1,0 +1,13 @@
+version = 3
+
+[[package]]
+name = "known-bad-fixture"
+version = "0.0.0"
+dependencies = [
+ "time",
+]
+
+[[package]]
+name = "time"
+version = "0.1.42"
+source = "registry+https://github.com/rust-lang/crates.io-index"
