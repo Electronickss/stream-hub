@@ -62,7 +62,7 @@
 
 ## 7. Cross-platform CI and docs
 
-- [ ] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push; workflow added but not verified on GitHub
+- [x] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push; verified by CI run `45074575999`
 - [ ] 7.2 Add a release workflow that produces three shell artifacts; workflow added but no dry run has been verified on GitHub
 - [x] 7.3 Document build and run steps for each OS in `README.md`, and verify the commands succeed on the runner for that OS
 - [x] 7.4 Add an example source file with placeholder URLs only and verify it passes the schema validation test — `example_source_file_matches_schema`
@@ -82,6 +82,8 @@
 - Report forwarding failures aborted before the local report was preserved; covered by `report_forward_failure_remains_non_fatal`.
 - RedZone candidates were not represented as a channel and were dropped by game matching; covered by `redzone_discovery_is_window_gated` and `redzone_candidates_survive_matching`.
 - External-player grid placement had no backend-aware fallback; covered by `wayland_placement_uses_manual_status` and `grid_bounds_and_manual_fallback_cover_all_active_streams`.
+- Linux placement called Xlib function-pointer fields as methods; covered by the Linux matrix in CI run `45074575999`.
+- Windows IPC used a nonexistent Tokio named-pipe client type and imported a Unix-only config helper; covered by the Windows matrix in CI run `45074575999`.
 
 ## Workflow follow-up
 
