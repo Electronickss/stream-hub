@@ -37,3 +37,14 @@ Core behavior MUST NOT require an R or Python installation at runtime.
 #### Scenario: Run on a clean machine
 - **WHEN** the client starts on a machine with no R or Python installed
 - **THEN** schedule and source-file behavior works normally
+
+### Requirement: Versioned release publication
+Pushing a `v*` tag MUST publish one release artifact per supported target to the GitHub Release for that version.
+
+#### Scenario: Tagged build publishes release assets
+- **WHEN** a tag matching `v*` is pushed
+- **THEN** the release workflow builds macOS arm64, Linux x64, and Windows x64 binaries, creates the GitHub Release named for that tag, and attaches one uniquely named binary per target
+
+#### Scenario: Manual run does not publish by default
+- **WHEN** the release workflow is dispatched manually without opting into publication
+- **THEN** it builds and uploads workflow artifacts without creating or modifying a GitHub Release

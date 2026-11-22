@@ -87,6 +87,12 @@ OS shell smoke behavior is exercised by:
 cargo test -p stream-hub-shell --test shell
 ```
 
+## Releases
+
+Pushing a tag matching `v*` runs `.github/workflows/release.yml`, builds release binaries for macOS arm64, Linux x64, and Windows x64, and publishes them as assets on the GitHub Release for that tag. Re-running for an existing release replaces the attached assets.
+
+For verification without publishing, dispatch the Release workflow manually and leave `publish` as `false`; it builds and uploads workflow artifacts only. Use `publish: draft` with an existing `tag` to create a draft release.
+
 ## OpenSpec
 
 Behavior changes follow OpenSpec deltas under `openspec/changes`. Add or update scenarios before changing behavior. When the OpenSpec CLI is available, validate with:

@@ -63,7 +63,7 @@
 ## 7. Cross-platform CI and docs
 
 - [x] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push; verified by CI run `45074575999`
-- [ ] 7.2 Add a release workflow that produces three shell artifacts; workflow added but no dry run has been verified on GitHub
+- [ ] 7.2 Add a release workflow that publishes three uniquely named shell artifacts to GitHub Releases on `v*` tags; workflow added but no dry run has been verified on GitHub
 - [x] 7.3 Document build and run steps for each OS in `README.md`, and verify the commands succeed on the runner for that OS
 - [x] 7.4 Add an example source file with placeholder URLs only and verify it passes the schema validation test — `example_source_file_matches_schema`
 
