@@ -13,6 +13,13 @@ The client MUST enumerate all connected displays with a stable identifier, name,
 - **WHEN** the client starts with three displays attached
 - **THEN** the user can choose each display by name when assigning a window
 
+### Requirement: Single GUI event loop
+The shell MUST enumerate connected displays and run the control window on the same GUI event loop. It MUST NOT create and discard an event loop before opening the control window.
+
+#### Scenario: Native shell launch
+- **WHEN** a user launches a native shell release binary
+- **THEN** the control window opens without an event loop recreation error
+
 ### Requirement: Grid view
 The client MUST arrange all active external player windows into a non-overlapping grid on the chosen display. The client MUST NOT embed a video decoder in the control window.
 

@@ -89,7 +89,9 @@ cargo test -p stream-hub-shell --test shell
 
 ## Releases
 
-Pushing a tag matching `v*` runs `.github/workflows/release.yml`, builds release binaries for macOS arm64, Linux x64, and Windows x64, and publishes them as assets on the GitHub Release for that tag. Re-running for an existing release replaces the attached assets.
+Pushing a tag matching `v*` runs `.github/workflows/release.yml` and publishes assets on the GitHub Release for that version. macOS arm64 and x64 ship as `stream-hub-aarch64-apple-darwin.dmg` and `stream-hub-x86_64-apple-darwin.dmg`; each disk image contains `Stream Hub.app` with the release version in its metadata. Linux x64 and Windows x64 ship as raw binaries.
+
+Open the macOS `.dmg`, drag `Stream Hub.app` to Applications, then launch it. The app is unsigned, so the first launch may require a right-click and `Open` instead of a double-click. Each release also includes a `SHA256SUMS` file for verifying downloaded assets. Re-running the workflow for an existing release replaces the attached assets.
 
 For verification without publishing, dispatch the Release workflow manually and leave `publish` as `false`; it builds and uploads workflow artifacts only. Use `publish: draft` with an existing `tag` to create a draft release.
 

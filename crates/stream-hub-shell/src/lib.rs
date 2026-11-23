@@ -30,16 +30,12 @@ pub fn run_with_args(args: &[String]) -> Result<(), String> {
     if args.iter().any(|arg| arg == "--smoke-test") {
         return smoke_test();
     }
-    let displays = enumerate_displays()?;
-    if displays.is_empty() {
-        return Err("no displays are available".into());
-    }
     eframe::run_native(
         "stream-hub",
         eframe::NativeOptions::default(),
         Box::new(move |cc| {
             let native_display = native_display_from_creation_context(cc);
-            Ok(Box::new(App::new(displays.clone(), native_display)?))
+            Ok(Box::new(App::new(Vec::new(), native_display)?))
         }),
     )
     .map_err(|error| error.to_string())
@@ -59,38 +55,30 @@ fn smoke_test() -> Result<(), String> {
     Ok(())
 }
 
-fn enumerate_displays() -> Result<Vec<Display>, String> {
-    let event_loop = winit::event_loop::EventLoop::new().map_err(|error| error.to_string())?;
-    let mut displays = Vec::new();
-    #[allow(deprecated)]
-    event_loop
-        .run(|_event, active| {
-            if displays.is_empty() {
-                let primary = active.primary_monitor();
-                displays = active
-                    .available_monitors()
-                    .enumerate()
-                    .map(|(index, monitor)| {
-                        let size = monitor.size();
-                        let position = monitor.position();
-                        Display {
-                            id: format!("display-{index}"),
-                            name: monitor
-                                .name()
-                                .unwrap_or_else(|| format!("Display {}", index + 1)),
-                            x: position.x,
-                            y: position.y,
-                            width: size.width,
-                            height: size.height,
-                            primary: primary.as_ref() == Some(&monitor),
-                        }
-                    })
-                    .collect();
+fn displays_from_frame(frame: &eframe::Frame) -> Vec<Display> {
+    let Some(window) = frame.winit_window() else {
+        return Vec::new();
+    };
+    let primary = window.primary_monitor();
+    window
+        .available_monitors()
+        .enumerate()
+        .map(|(index, monitor)| {
+            let size = monitor.size();
+            let position = monitor.position();
+            Display {
+                id: format!("display-{index}"),
+                name: monitor
+                    .name()
+                    .unwrap_or_else(|| format!("Display {}", index + 1)),
+                x: position.x,
+                y: position.y,
+                width: size.width,
+                height: size.height,
+                primary: primary.as_ref() == Some(&monitor),
             }
-            active.exit();
         })
-        .map_err(|error| error.to_string())?;
-    Ok(displays)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +314,7 @@ struct App {
     warnings: Vec<String>,
     status: String,
     displays: Vec<Display>,
+    displays_initialized: bool,
     selected_display: String,
     layout_mode: LayoutMode,
     native_display: NativeDisplay,
@@ -354,12 +343,13 @@ impl App {
             warnings,
             status: "Loading schedule and sources...".into(),
             displays,
+            displays_initialized: false,
             selected_display,
             layout_mode: LayoutMode::PopOut,
             native_display,
             layout_state,
             active: BTreeMap::new(),
-            last_display_check: Instant::now(),
+            last_display_check: Instant::now() - Duration::from_secs(2),
         };
         app.refresh();
         Ok(app)
@@ -656,17 +646,17 @@ impl App {
         self.push_placement_status(&placement);
     }
 
-    fn check_display_topology(&mut self) {
+    fn check_display_topology(&mut self, frame: &eframe::Frame) {
         if self.last_display_check.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.last_display_check = Instant::now();
-        let Ok(displays) = enumerate_displays() else {
-            return;
-        };
-        if displays == self.displays {
+        let displays = displays_from_frame(frame);
+        if displays.is_empty() || (self.displays_initialized && displays == self.displays) {
             return;
         }
+        let topology_changed = self.displays_initialized;
+        self.displays_initialized = true;
         self.layout_state = layout::resolve_disconnects(&self.layout_state, &displays);
         if !displays
             .iter()
@@ -677,14 +667,16 @@ impl App {
                 .unwrap_or_default();
         }
         self.displays = displays;
-        let _ = layout::save_state(&self.layout_state);
-        self.status = "Display topology changed; stored layouts were reconciled".into();
+        if topology_changed {
+            let _ = layout::save_state(&self.layout_state);
+            self.status = "Display topology changed; stored layouts were reconciled".into();
+        }
     }
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.check_display_topology();
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.check_display_topology(frame);
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Games");
             ui.label(&self.status);
@@ -927,4 +919,14 @@ async fn load_data(config: &Config) -> Result<LoadedData, String> {
         warnings,
         snapshot,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displays_from_headless_frame_are_empty() {
+        assert!(displays_from_frame(&eframe::Frame::_new_kittest()).is_empty());
+    }
 }

@@ -62,16 +62,19 @@
 
 ## 7. Cross-platform CI and docs
 
-- [x] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push; verified by CI run `45074575999`
-- [ ] 7.2 Add a release workflow that publishes three uniquely named shell artifacts to GitHub Releases on `v*` tags; workflow added but no dry run has been verified on GitHub
+- [x] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push; verified by CI runs `45074575999` and `45078531370`
+- [x] 7.2 Add a release workflow that publishes four uniquely named shell artifacts to GitHub Releases on `v*` tags, including macOS arm64 and x64; raw-binary packaging verified by release runs `45078534837` and `45080168502`
 - [x] 7.3 Document build and run steps for each OS in `README.md`, and verify the commands succeed on the runner for that OS
 - [x] 7.4 Add an example source file with placeholder URLs only and verify it passes the schema validation test — `example_source_file_matches_schema`
+- [x] 7.5 Add Intel macOS (`x86_64-apple-darwin`) to CI and release matrices; verified by CI run `45078531370` and release build run `45078534837`
+- [ ] 7.6 Package macOS release builds as versioned `.dmg` files containing `Stream Hub.app`; verify the app bundle smoke test in CI and the public `v0.1.0` asset on macOS
 
 ## 8. Integration verification
 
 - [x] 8.1 Run an end-to-end CLI flow from a fixture schedule and source file through candidate selection to a fake player launch — `play_auto_selects_and_reaps_fake_player`
 - [x] 8.2 Run `openspec validate nfl-streams-client --strict` and verify it reports no errors; passes locally
 - [x] 8.3 Re-read every spec requirement and confirm at least one passing test or observable shell behavior exists for each scenario; see regression coverage sections in `docs/`
+- [x] 8.4 Fix native shell startup to enumerate displays from the active eframe frame; verified by `displays_from_headless_frame_are_empty` and local macOS launch without an event loop recreation error
 
 ## Bug regression ledger
 
@@ -84,8 +87,12 @@
 - External-player grid placement had no backend-aware fallback; covered by `wayland_placement_uses_manual_status` and `grid_bounds_and_manual_fallback_cover_all_active_streams`.
 - Linux placement called Xlib function-pointer fields as methods; covered by the Linux matrix in CI run `45074575999`.
 - Windows IPC used a nonexistent Tokio named-pipe client type and imported a Unix-only config helper; covered by the Windows matrix in CI run `45074575999`.
+- Native shells created and discarded a winit event loop before eframe startup, which failed on macOS with `EventLoop can't be recreated`; covered by `displays_from_headless_frame_are_empty`, the single GUI event loop scenario, PR check run `45083623888`, and the `v0.0.0-draft-fix` Intel asset launch.
 
 ## Workflow follow-up
 
+- Draft publish verification for `v0.0.0-draft-test` passed in release run `45080168502`; no public release was created.
+- Native shell fix passed PR checks in run `45083623888`; draft release `v0.0.0-draft-fix` passed release run `45084023479`. The tag-triggered public publish run `45083938043` was cancelled before publication.
+- The `v0.0.0-draft-fix` Intel asset has SHA-256 `95d9ed66b1e454a30050b00e7bf7340499097543163015184d89d4255974f62d`; `--smoke-test` passed and a normal launch stayed alive without an event loop recreation error.
 - Archive the change after review is satisfied, using the OpenSpec archive workflow.
 - Verify the archived result with `openspec status` and confirm the delta specs were promoted into `openspec/specs/`.
