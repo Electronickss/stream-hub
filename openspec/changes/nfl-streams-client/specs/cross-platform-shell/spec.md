@@ -38,12 +38,19 @@ Core behavior MUST NOT require an R or Python installation at runtime.
 - **WHEN** the client starts on a machine with no R or Python installed
 - **THEN** schedule and source-file behavior works normally
 
+### Requirement: macOS release packaging
+macOS release artifacts MUST be double-clickable disk images that contain a `Stream Hub.app` bundle. The app bundle MUST carry the release version in its metadata and MUST NOT require the user to open a raw Unix binary.
+
+#### Scenario: macOS release opens as an app
+- **WHEN** a user downloads and opens the macOS release artifact
+- **THEN** Finder mounts a disk image containing `Stream Hub.app`, and the app bundle reports the release tag version
+
 ### Requirement: Versioned release publication
 Pushing a `v*` tag MUST publish one release artifact per supported target to the GitHub Release for that version.
 
 #### Scenario: Tagged build publishes release assets
 - **WHEN** a tag matching `v*` is pushed
-- **THEN** the release workflow builds macOS arm64, macOS x64, Linux x64, and Windows x64 binaries, creates the GitHub Release named for that tag, and attaches one uniquely named binary per target
+- **THEN** the release workflow builds all four targets, creates the GitHub Release named for that tag, and attaches a versioned `.dmg` for each macOS target plus one uniquely named raw binary for Linux x64 and Windows x64
 
 #### Scenario: Manual run does not publish by default
 - **WHEN** the release workflow is dispatched manually without opting into publication

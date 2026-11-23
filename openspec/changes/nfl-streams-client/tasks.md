@@ -63,10 +63,11 @@
 ## 7. Cross-platform CI and docs
 
 - [x] 7.1 Add a GitHub Actions matrix that builds and tests macOS, Linux, and Windows on every push; verified by CI runs `45074575999` and `45078531370`
-- [x] 7.2 Add a release workflow that publishes four uniquely named shell artifacts to GitHub Releases on `v*` tags, including macOS arm64 and x64; build path verified by release run `45078534837` and publish path verified by draft release run `45080168502`
+- [x] 7.2 Add a release workflow that publishes four uniquely named shell artifacts to GitHub Releases on `v*` tags, including macOS arm64 and x64; raw-binary packaging verified by release runs `45078534837` and `45080168502`
 - [x] 7.3 Document build and run steps for each OS in `README.md`, and verify the commands succeed on the runner for that OS
 - [x] 7.4 Add an example source file with placeholder URLs only and verify it passes the schema validation test — `example_source_file_matches_schema`
 - [x] 7.5 Add Intel macOS (`x86_64-apple-darwin`) to CI and release matrices; verified by CI run `45078531370` and release build run `45078534837`
+- [ ] 7.6 Package macOS release builds as versioned `.dmg` files containing `Stream Hub.app`; verify the app bundle smoke test in CI and the public `v0.1.0` asset on macOS
 
 ## 8. Integration verification
 

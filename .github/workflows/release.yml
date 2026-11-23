@@ -21,6 +21,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
 
 permissions:
   contents: read
@@ -37,22 +38,26 @@ jobs:
             target: aarch64-apple-darwin
             package: stream-hub-macos
             binary: stream-hub-macos
-            asset: stream-hub-aarch64-apple-darwin
+            asset: stream-hub-aarch64-apple-darwin.dmg
+            format: dmg
           - os: macos-latest
             target: x86_64-apple-darwin
             package: stream-hub-macos
             binary: stream-hub-macos
-            asset: stream-hub-x86_64-apple-darwin
+            asset: stream-hub-x86_64-apple-darwin.dmg
+            format: dmg
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             package: stream-hub-linux
             binary: stream-hub-linux
             asset: stream-hub-x86_64-unknown-linux-gnu
+            format: raw
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             package: stream-hub-windows
             binary: stream-hub-windows.exe
             asset: stream-hub-x86_64-pc-windows-msvc.exe
+            format: raw
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,8 +74,60 @@ jobs:
       - name: Prepare release asset
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release-assets
-          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "release-assets/${{ matrix.asset }}"
+          if [[ "${{ matrix.format }}" == "dmg" ]]; then
+            app="Stream Hub.app"
+            mkdir -p "$app/Contents/MacOS"
+            cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$app/Contents/MacOS/${{ matrix.binary }}"
+            version="${RELEASE_TAG#v}"
+            if [[ -z "$version" ]]; then
+              version="0.0.0-dev"
+            fi
+            cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>${{ matrix.binary }}</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.electronickss.stream-hub</string>
+            <key>CFBundleName</key>
+            <string>Stream Hub</string>
+            <key>CFBundleDisplayName</key>
+            <string>Stream Hub</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${version}</string>
+            <key>CFBundleVersion</key>
+            <string>${version}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+            hdiutil create -volname "Stream Hub" -srcfolder "$app" -ov -format UDZO "release-assets/${{ matrix.asset }}"
+          else
+            cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "release-assets/${{ matrix.asset }}"
+          fi
+
+      - name: Verify macOS app bundle
+        if: matrix.format == 'dmg'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount_point="$RUNNER_TEMP/stream-hub-verify-${{ matrix.target }}"
+          mkdir -p "$mount_point"
+          hdiutil attach "release-assets/${{ matrix.asset }}" -nobrowse -mountpoint "$mount_point"
+          "$mount_point/Stream Hub.app/Contents/MacOS/${{ matrix.binary }}" --smoke-test
+          plutil -extract CFBundleShortVersionString raw -o - "$mount_point/Stream Hub.app/Contents/Info.plist"
+          hdiutil detach "$mount_point"
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
@@ -94,8 +151,8 @@ jobs:
           pattern: stream-hub-*
           path: release-assets
           merge-multiple: true
-      - name: Mark Unix assets executable
-        run: chmod +x release-assets/stream-hub-aarch64-apple-darwin release-assets/stream-hub-x86_64-apple-darwin release-assets/stream-hub-x86_64-unknown-linux-gnu
+      - name: Mark Linux asset executable
+        run: chmod +x release-assets/stream-hub-x86_64-unknown-linux-gnu
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -111,6 +168,7 @@ jobs:
             echo "Release tag must start with v, got: $RELEASE_TAG" >&2
             exit 1
           fi
+          (cd release-assets && sha256sum * > SHA256SUMS)
           assets=(release-assets/*)
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
