@@ -113,5 +113,5 @@
 - Schedule repair passed PR checks in run `45112400600`; PR https://github.com/Electronickss/stream-hub/pull/4 merged as `492be0e98f141593fd319d8b2adefaf600ef5860`.
 - Public release `v0.1.1` passed release run `45112735079` and is live at https://github.com/Electronickss/stream-hub/releases/tag/v0.1.1 with both macOS DMGs, Linux binary, Windows binary, and `SHA256SUMS`.
 - Public `v0.1.1` verification: `SHA256SUMS` matched every asset, both DMGs mounted `Stream Hub.app` with version `0.1.1`, the ARM binary was `arm64`, and the Intel shell fetched and cached 272 live games for `2026`.
-- Archive the change after review is satisfied, using the OpenSpec archive workflow.
-- Verify the archived result with `openspec status` and confirm the delta specs were promoted into `openspec/specs/`.
+- Archived the change with `openspec archive nfl-streams-client --yes` as `2026-11-22-nfl-streams-client`.
+- Verified the archived result with `openspec validate --all --strict` and `openspec validate --specs --strict`; the delta specs were promoted into `openspec/specs/`.
