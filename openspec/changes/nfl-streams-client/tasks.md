@@ -76,6 +76,14 @@
 - [x] 8.3 Re-read every spec requirement and confirm at least one passing test or observable shell behavior exists for each scenario; see regression coverage sections in `docs/`
 - [x] 8.4 Fix native shell startup to enumerate displays from the active eframe frame; verified by `displays_from_headless_frame_are_empty` and local macOS launch without an event loop recreation error
 
+## 9. Schedule loading repair
+
+- [x] 9.1 Use the published nflverse schedule release URL — `default_schedule_url_uses_published_nflverse_release`
+- [x] 9.2 Filter fetched rows to the requested season and skip historical rows without kickoff times — `fetch_season_filters_published_dataset`
+- [x] 9.3 Preserve HTTP status details when no cache exists — `http_status_error_is_reported_without_cache`
+- [x] 9.4 Show only games in the next seven local days — `upcoming_games_are_limited_to_seven_days`
+- [x] 9.5 Update schedule docs for the live feed shape and the upcoming-game window
+
 ## Bug regression ledger
 
 - Manual playable YAML entries were ineligible because health was `Unknown`; covered by `malformed_entries_are_skipped_with_actionable_warnings` and `discovery_health_checks_and_auto_selects`.
@@ -89,6 +97,10 @@
 - Windows IPC used a nonexistent Tokio named-pipe client type and imported a Unix-only config helper; covered by the Windows matrix in CI run `45074575999`.
 - Native shells created and discarded a winit event loop before eframe startup, which failed on macOS with `EventLoop can't be recreated`; covered by `displays_from_headless_frame_are_empty`, the single GUI event loop scenario, PR check run `45083623888`, and the public `v0.1.0` Intel app bundle launch.
 - macOS release binaries opened in TextEdit from Finder; covered by the DMG packaging scenario and the public `v0.1.0` DMGs, which mount `Stream Hub.app` with version `0.1.0`.
+- The default schedule URL returned HTTP 404; covered by `default_schedule_url_uses_published_nflverse_release`.
+- The published dataset's historical rows have blank kickoff times and were rejected before season filtering; covered by `fetch_season_filters_published_dataset`.
+- HTTP status errors were collapsed into a generic unavailable error with no cache; covered by `http_status_error_is_reported_without_cache`.
+- The shell showed every loaded game instead of the upcoming window; covered by `upcoming_games_are_limited_to_seven_days`.
 
 ## Workflow follow-up
 
@@ -97,5 +109,6 @@
 - The `v0.0.0-draft-fix` Intel asset has SHA-256 `95d9ed66b1e454a30050b00e7bf7340499097543163015184d89d4255974f62d`; `--smoke-test` passed and a normal launch stayed alive without an event loop recreation error.
 - Public release `v0.1.0` passed release run `45089956602` and is live at https://github.com/Electronickss/stream-hub/releases/tag/v0.1.0 with both macOS DMGs, Linux binary, Windows binary, and `SHA256SUMS`.
 - Public Intel DMG verification: app metadata version `0.1.0`, `--smoke-test` passed, binary launch stayed alive, and `open "Stream Hub.app"` started the app process.
+- Schedule repair verified locally: the CLI returned 11 games for `2026-11-22` from the live nflverse feed and the full gate passed with 48 tests.
 - Archive the change after review is satisfied, using the OpenSpec archive workflow.
 - Verify the archived result with `openspec status` and confirm the delta specs were promoted into `openspec/specs/`.

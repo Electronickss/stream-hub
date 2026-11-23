@@ -221,6 +221,45 @@ async fn no_cache_and_no_network_is_error() {
     clear_data_root();
 }
 
+#[test]
+fn default_schedule_url_uses_published_nflverse_release() {
+    assert_eq!(
+        schedule::default_schedule_url(),
+        "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv"
+    );
+}
+
+#[tokio::test]
+async fn fetch_season_filters_published_dataset() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let csv = "game_id,season,game_type,week,gameday,gametime,home_team,away_team\n1999_01_MIN_ATL,1999,REG,1,1999-09-12,,MIN,ATL\n2026_11_MIA_BUF,2026,REG,11,2026-11-22,13:00,BUF,MIA\n";
+    let (url, server) = spawn_server(1, move |_| http_response("200 OK", "", csv)).await;
+    let http = ReqwestScheduleHttpClient::new(std::time::Duration::from_secs(5)).unwrap();
+    let provider = NflScheduleProvider::new(url, http, config::cache_dir(), schedule_settings());
+    let snapshot = provider.fetch_season(2026).await.unwrap();
+    assert_eq!(snapshot.games.len(), 1);
+    assert_eq!(snapshot.games[0].season, 2026);
+    assert_eq!(snapshot.games[0].game_id, "2026_11_MIA_BUF");
+    server.await.unwrap();
+    clear_data_root();
+}
+
+#[tokio::test]
+async fn http_status_error_is_reported_without_cache() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let (url, server) = spawn_server(1, |_| http_response("404 Not Found", "", "missing")).await;
+    let http = ReqwestScheduleHttpClient::new(std::time::Duration::from_secs(5)).unwrap();
+    let provider = NflScheduleProvider::new(url, http, config::cache_dir(), schedule_settings());
+    let error = provider.fetch_season(2026).await.unwrap_err();
+    assert!(matches!(error, ScheduleError::Status { status: 404 }));
+    server.await.unwrap();
+    clear_data_root();
+}
+
 #[tokio::test]
 async fn oversized_response_is_bounded() {
     let _guard = ENV_LOCK.lock().await;
