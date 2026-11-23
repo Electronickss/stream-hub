@@ -11,7 +11,8 @@ use thiserror::Error;
 
 use crate::config::ScheduleConfig;
 
-const NFL_SCHEDULE_URL: &str = "https://raw.githubusercontent.com/nflverse/nflverse-data/master/releases/schedules/schedules.csv";
+const NFL_SCHEDULE_URL: &str =
+    "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv";
 
 #[derive(Debug, Error)]
 pub enum ScheduleError {
@@ -351,6 +352,7 @@ where
             Ok(response) => (Some(response), None),
             Err(error) => (None, Some(error)),
         };
+        let response_status = response.as_ref().map(|response| response.status);
         let max_staleness = Duration::from_secs(self.settings.max_staleness_hours * 3600);
         match (response, cached) {
             (Some(response), _) if response.status == 304 => {
@@ -367,7 +369,7 @@ where
                 })
             }
             (Some(response), _) if response.status == 200 => {
-                let games = parse_nflverse_schedule(&response.body)?;
+                let games = parse_nflverse_schedule_for_season(&response.body, season)?;
                 let entry = CacheEntry {
                     fetched_at: Utc::now(),
                     etag: response.etag,
@@ -399,13 +401,29 @@ where
                     served_from_cache: true,
                 })
             }
-            (Some(_), None) => Err(ScheduleError::Unavailable),
+            (Some(_), None) => Err(ScheduleError::Status {
+                status: response_status.unwrap_or_default(),
+            }),
             (None, None) => Err(request_error.unwrap_or(ScheduleError::Unavailable)),
         }
     }
 }
 
 pub fn parse_nflverse_schedule(bytes: &[u8]) -> Result<Vec<Game>, ScheduleError> {
+    parse_nflverse_schedule_filtered(bytes, None)
+}
+
+pub fn parse_nflverse_schedule_for_season(
+    bytes: &[u8],
+    season: u16,
+) -> Result<Vec<Game>, ScheduleError> {
+    parse_nflverse_schedule_filtered(bytes, Some(season))
+}
+
+fn parse_nflverse_schedule_filtered(
+    bytes: &[u8],
+    season_filter: Option<u16>,
+) -> Result<Vec<Game>, ScheduleError> {
     let text = String::from_utf8_lossy(bytes);
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(true)
@@ -443,22 +461,41 @@ pub fn parse_nflverse_schedule(bytes: &[u8]) -> Result<Vec<Game>, ScheduleError>
             row,
             detail: error.to_string(),
         })?;
-        let value = |column: &str| -> Result<String, ScheduleError> {
-            let position = headers
-                .iter()
-                .position(|header| header == column)
-                .ok_or_else(|| ScheduleError::MissingColumn {
-                    column: column.into(),
-                })?;
+        let raw_value = |column: &str| -> Option<String> {
+            let position = headers.iter().position(|header| header == column)?;
             record
                 .get(position)
                 .map(str::to_owned)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| ScheduleError::InvalidField {
-                    field: column.into(),
+        };
+        let value = |column: &str| -> Result<String, ScheduleError> {
+            raw_value(column).ok_or_else(|| ScheduleError::InvalidField {
+                field: column.into(),
+                row,
+                detail: "empty value".into(),
+            })
+        };
+        let season =
+            value("season")?
+                .parse::<u16>()
+                .map_err(|error| ScheduleError::InvalidField {
+                    field: "season".into(),
+                    row,
+                    detail: error.to_string(),
+                })?;
+        if season_filter.is_some_and(|requested| requested != season) {
+            continue;
+        }
+        let time_text = match raw_value("gametime") {
+            Some(time) => time,
+            None if season_filter.is_some() => continue,
+            None => {
+                return Err(ScheduleError::InvalidField {
+                    field: "gametime".into(),
                     row,
                     detail: "empty value".into(),
-                })
+                });
+            }
         };
         let gameday =
             NaiveDate::parse_from_str(&value("gameday")?, "%Y-%m-%d").map_err(|error| {
@@ -468,7 +505,6 @@ pub fn parse_nflverse_schedule(bytes: &[u8]) -> Result<Vec<Game>, ScheduleError>
                     detail: error.to_string(),
                 }
             })?;
-        let time_text = value("gametime")?;
         let time = parse_game_time(&time_text).ok_or_else(|| ScheduleError::InvalidField {
             field: "gametime".into(),
             row,
@@ -484,14 +520,6 @@ pub fn parse_nflverse_schedule(bytes: &[u8]) -> Result<Vec<Game>, ScheduleError>
                 row,
                 detail: format!("ambiguous or nonexistent Eastern time {time_text:?} on {gameday}"),
             })?;
-        let season =
-            value("season")?
-                .parse::<u16>()
-                .map_err(|error| ScheduleError::InvalidField {
-                    field: "season".into(),
-                    row,
-                    detail: error.to_string(),
-                })?;
         let week = value("week")?
             .parse::<u16>()
             .map_err(|error| ScheduleError::InvalidField {

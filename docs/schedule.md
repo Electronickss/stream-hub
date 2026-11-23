@@ -1,6 +1,6 @@
 # Schedule behavior
 
-The client fetches the nflverse schedules CSV by default. The schedule is parsed into games with a stable `game_id`, season, game type, week, gameday, kickoff time, and home/away teams.
+The client fetches the published nflverse `games.csv` release by default. The response contains multiple seasons; the provider keeps only the requested season and ignores historical rows without kickoff times. Games carry a stable `game_id`, season, game type, week, gameday, kickoff time, and home/away teams.
 
 ## Fetching and caching
 
@@ -8,6 +8,7 @@ The client fetches the nflverse schedules CSV by default. The schedule is parsed
 - `ETag` and `If-Modified-Since` are used for conditional requests.
 - A fresh cache hit avoids re-parsing the full schedule when the server reports no change.
 - If the network fails and a cached snapshot exists, the cached snapshot is served as stale with a visible warning.
+- If the network returns an error status and no usable cache exists, the CLI and shell surface the HTTP status.
 - If the network fails and no usable cache exists, the CLI and shell surface a typed error.
 
 Configuration keys under `schedule`:
@@ -23,7 +24,6 @@ schedule:
 
 Use `--schedule-file` with the CLI to parse a local nflverse-style CSV. Required columns are:
 
-- `league`
 - `season`
 - `game_type`
 - `week`
@@ -46,7 +46,7 @@ A stable `game_id` wins over the fallback key. Fallback-key collisions are repor
 
 ## Time windows
 
-The shell's game list uses local gameday boundaries. Kickoff times are converted from Eastern time to the configured zone with `chrono-tz`.
+The shell's game list shows games with local kickoff dates from today through seven days from today. Kickoff times are converted from Eastern time to the local zone with `chrono`.
 
 RedZone is a channel window, not a game. It is available when the loaded schedule contains an NFL regular-season game on the current Eastern Sunday and the current time is between 13:00 and 20:00 Eastern.
 
@@ -63,3 +63,7 @@ RedZone is a channel window, not a game. It is available when the loaded schedul
 - `oversized_response_is_bounded`
 - `matching_supports_stable_id_fallback_and_collisions`
 - `redzone_window_requires_sunday_afternoon`
+- `default_schedule_url_uses_published_nflverse_release`
+- `fetch_season_filters_published_dataset`
+- `http_status_error_is_reported_without_cache`
+- `upcoming_games_are_limited_to_seven_days`

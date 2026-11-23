@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, Local, Utc};
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use tokio::runtime::Runtime;
 
@@ -147,6 +147,22 @@ pub fn centered_rect(display: &Display) -> Rect {
         width,
         height,
     }
+}
+
+pub fn games_for_upcoming_window(
+    games: &[schedule::Game],
+    now: DateTime<Utc>,
+) -> Vec<schedule::Game> {
+    let local_today = now.with_timezone(&Local).date_naive();
+    let end = local_today + chrono::Duration::days(7);
+    games
+        .iter()
+        .filter(|game| {
+            let kickoff_day = game.kickoff_utc.with_timezone(&Local).date_naive();
+            kickoff_day >= local_today && kickoff_day <= end
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn redzone_control_available(
@@ -358,14 +374,17 @@ impl App {
     fn refresh(&mut self) {
         match self.runtime.block_on(load_data(&self.config)) {
             Ok(loaded) => {
-                self.games = loaded.games;
+                let visible_games = games_for_upcoming_window(&loaded.games, Utc::now());
+                let total_games = loaded.games.len();
+                self.games = visible_games;
                 self.candidates = loaded.candidates;
                 self.redzone_available = loaded.redzone_available;
                 self.warnings.extend(loaded.warnings);
                 let stale = loaded.snapshot.is_stale();
                 self.status = format!(
-                    "Loaded {} games and {} candidates{}",
+                    "Loaded {} games in the next 7 days ({} total) and {} candidates{}",
                     self.games.len(),
+                    total_games,
                     self.candidates.len(),
                     if stale { " (schedule is stale)" } else { "" }
                 );

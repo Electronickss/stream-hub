@@ -20,6 +20,10 @@ The NFL provider MUST obtain schedule games from the nflverse published schedule
 - **WHEN** the NFL provider is asked for a season
 - **THEN** it returns normalized games carrying season, week, game type, home team, away team, and the stable nflverse game identifier
 
+#### Scenario: Load the published nflverse dataset
+- **WHEN** the NFL provider fetches the published dataset containing multiple seasons and historical rows with blank kickoff times
+- **THEN** it ignores rows outside the requested season and rows without a usable kickoff, and returns normalized games for the requested season
+
 ### Requirement: Kickoff time normalization
 Kickoff times MUST be interpreted in the dataset's Eastern time zone and exposed to the user in their local time zone.
 
@@ -33,6 +37,13 @@ The system MUST return only games whose kickoff falls within a requested local d
 #### Scenario: Sunday window
 - **WHEN** the user requests the coming Sunday
 - **THEN** only games kicking off inside that local date boundary are returned
+
+### Requirement: Upcoming game window
+The shell MUST show only games kicking off between the user's local date and seven days after it.
+
+#### Scenario: Next seven days
+- **WHEN** the loaded schedule contains games across a full season
+- **THEN** the game list shows only games whose local kickoff falls in the next seven days
 
 ### Requirement: Schedule cache and offline fallback
 Fetched schedule data MUST be cached locally, and the last successful cache MUST be served when the data source is unreachable, with its fetch age exposed to the user.

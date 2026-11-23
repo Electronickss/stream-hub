@@ -1,7 +1,7 @@
 use std::ptr::NonNull;
 use std::sync::Mutex;
 
-use chrono::{NaiveDate, TimeZone, Utc};
+use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use raw_window_handle::{
     AppKitDisplayHandle, RawDisplayHandle, WaylandDisplayHandle, WindowsDisplayHandle,
     XlibDisplayHandle,
@@ -134,4 +134,34 @@ fn redzone_control_requires_window_and_healthy_candidate() {
         &[unhealthy],
         sunday
     ));
+}
+
+#[test]
+fn upcoming_games_are_limited_to_seven_days() {
+    let now = Utc::now();
+    let local_today = now.with_timezone(&Local).date_naive();
+    let make_game = |id: &str, day: NaiveDate| stream_hub_core::schedule::Game {
+        league: "nfl".into(),
+        season: 2026,
+        game_type: "REG".into(),
+        week: 11,
+        gameday: day,
+        kickoff_utc: Local
+            .from_local_datetime(&day.and_hms_opt(12, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .with_timezone(&Utc),
+        home_team: "HOME".into(),
+        away_team: "AWAY".into(),
+        game_id: id.into(),
+    };
+    let games = vec![
+        make_game("past", local_today - ChronoDuration::days(1)),
+        make_game("today", local_today),
+        make_game("soon", local_today + ChronoDuration::days(5)),
+        make_game("later", local_today + ChronoDuration::days(8)),
+    ];
+    let visible = stream_hub_shell::games_for_upcoming_window(&games, now);
+    let ids: Vec<String> = visible.into_iter().map(|game| game.game_id).collect();
+    assert_eq!(ids, vec!["today".to_owned(), "soon".to_owned()]);
 }
