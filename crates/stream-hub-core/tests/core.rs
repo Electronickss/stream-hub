@@ -961,9 +961,11 @@ fn layout_state_persists_and_restores() {
 
 #[test]
 fn source_path_from_input_accepts_absolute_and_tilde_paths() {
+    let absolute = std::env::temp_dir().join("streams.yaml");
+    let input = absolute.to_string_lossy();
     assert_eq!(
-        config::source_path_from_input("/tmp/streams.yaml").unwrap(),
-        Some(PathBuf::from("/tmp/streams.yaml"))
+        config::source_path_from_input(&input).unwrap(),
+        Some(absolute.clone())
     );
     if let Some(home) = dirs::home_dir() {
         assert_eq!(
