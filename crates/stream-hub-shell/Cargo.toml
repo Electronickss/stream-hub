@@ -11,6 +11,8 @@ rust-version.workspace = true
 stream-hub-core = { version = "0.1", path = "../stream-hub-core" }
 eframe = "0.37"
 egui = "0.37"
+egui_extras = { version = "0.37", default-features = false, features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 winit = "0.30"
 chrono = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -29,4 +31,5 @@ objc2-core-foundation = "0.3"
 x11-dl = "2"
 
 [dev-dependencies]
+egui_kittest = "0.37"
 tempfile = "3"

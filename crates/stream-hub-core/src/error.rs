@@ -6,6 +6,8 @@ pub enum CoreError {
     Config(#[from] crate::config::ConfigError),
     #[error("schedule error: {0}")]
     Schedule(#[from] crate::schedule::ScheduleError),
+    #[error("team asset error: {0}")]
+    TeamAssets(#[from] crate::team_assets::TeamAssetsError),
     #[error("source error: {0}")]
     Source(#[from] crate::source::SourceError),
     #[error("playback error: {0}")]

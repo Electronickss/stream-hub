@@ -2,7 +2,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc, Weekday};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, Utc, Weekday};
 use chrono_tz::America::New_York;
 use chrono_tz::Tz;
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
@@ -77,6 +77,20 @@ impl Game {
             away: self.away_team.clone(),
         }
     }
+}
+
+pub fn games_in_lookahead(games: &[Game], now: DateTime<Utc>, days: u8) -> Vec<Game> {
+    let days = i64::from(days.clamp(1, 30));
+    let local_today = now.with_timezone(&Local).date_naive();
+    let end = local_today + chrono::Duration::days(days);
+    games
+        .iter()
+        .filter(|game| {
+            let kickoff_day = game.kickoff_utc.with_timezone(&Local).date_naive();
+            kickoff_day >= local_today && kickoff_day <= end
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn redzone_window_active(games: &[Game], now: DateTime<Utc>) -> bool {
@@ -353,7 +367,8 @@ where
             Err(error) => (None, Some(error)),
         };
         let response_status = response.as_ref().map(|response| response.status);
-        let max_staleness = Duration::from_secs(self.settings.max_staleness_hours * 3600);
+        let max_staleness =
+            Duration::from_secs(self.settings.max_staleness_hours.saturating_mul(3600));
         match (response, cached) {
             (Some(response), _) if response.status == 304 => {
                 let mut entry = self.read_cache(season).ok_or(ScheduleError::Unavailable)?;

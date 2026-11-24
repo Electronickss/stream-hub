@@ -18,7 +18,25 @@ schedule:
   max_staleness_hours: 48
   timeout_seconds: 15
   max_response_bytes: 16777216
+  lookahead_days: 7
 ```
+
+`lookahead_days` must be an integer from 1 through 30. Invalid values are replaced with the default of 7 and reported as a warning when the config is loaded.
+
+## Views and lookahead
+
+The shell keeps all display controls in one collapsible Settings section: source file, lookahead days, default view mode, and the team-assets toggle. The default view is saved to `view.mode`:
+
+```yaml
+view:
+  mode: list # list, detail, or grid
+```
+
+Changing the view keeps the loaded schedule and selected game. Collapsing Settings never hides the game area. Lookahead changes are saved immediately and take effect on the next refresh cycle; the Settings action that changes the window refreshes the schedule and any enabled team assets in the same step.
+
+- **List** shows each game with teams and local kickoff time, plus Inspect and Watch actions.
+- **Detail** shows full game metadata and ordered stream candidates with their reasons. It states explicitly when no candidates exist for a game.
+- **Grid** groups games by local date into responsive cards that wrap in narrow windows.
 
 ## Local CSV input
 
@@ -46,7 +64,7 @@ A stable `game_id` wins over the fallback key. Fallback-key collisions are repor
 
 ## Time windows
 
-The shell's game list shows games with local kickoff dates from today through seven days from today. Kickoff times are converted from Eastern time to the local zone with `chrono`.
+By default, the shell shows games with local kickoff dates from today through seven days from today. The window is configurable from 1 through 30 days with `schedule.lookahead_days`. Past games are excluded; the current local day is always included. Kickoff times are converted from Eastern time to the local zone with `chrono`.
 
 RedZone is a channel window, not a game. It is available when the loaded schedule contains an NFL regular-season game on the current Eastern Sunday and the current time is between 13:00 and 20:00 Eastern.
 
@@ -67,3 +85,17 @@ RedZone is a channel window, not a game. It is available when the loaded schedul
 - `fetch_season_filters_published_dataset`
 - `http_status_error_is_reported_without_cache`
 - `upcoming_games_are_limited_to_seven_days`
+- `default_lookahead_is_seven_days`
+- `shorter_and_longer_lookahead_boundaries`
+- `lookahead_uses_local_date_boundaries`
+- `view_mode_switch_keeps_loaded_games`
+- `view_mode_survives_restart`
+- `corrupt_view_mode_falls_back_to_list`
+- `settings_section_exposes_all_options`
+- `change_window_saves_and_refreshes`
+- `lookahead_control_rejects_out_of_range`
+- `list_view_shows_team_and_kickoff`
+- `detail_view_shows_full_game_metadata`
+- `detail_candidates_keep_order_and_reason`
+- `grid_groups_games_by_local_date`
+- `grid_reflows_at_narrow_width`
