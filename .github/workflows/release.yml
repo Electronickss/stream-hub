@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -21,7 +22,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
 
 permissions:
   contents: read
@@ -82,8 +83,13 @@ jobs:
             cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$app/Contents/MacOS/${{ matrix.binary }}"
             version="${RELEASE_TAG#v}"
             if [[ -z "$version" ]]; then
-              version="0.0.0-dev"
+              package_id="$(cargo pkgid -p stream-hub-core)"
+              version="${package_id##*#}"
+              build_version="${version}.${GITHUB_RUN_NUMBER}"
+            else
+              build_version="$version"
             fi
+
             cat > "$app/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -104,7 +110,7 @@ jobs:
             <key>CFBundleShortVersionString</key>
             <string>${version}</string>
             <key>CFBundleVersion</key>
-            <string>${version}</string>
+            <string>${build_version}</string>
             <key>LSMinimumSystemVersion</key>
             <string>11.0</string>
             <key>NSHighResolutionCapable</key>
@@ -131,14 +137,14 @@ jobs:
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
-          name: stream-hub-${{ matrix.target }}
+          name: stream-hub-${{ matrix.target }}-${{ github.run_number }}
           path: release-assets/${{ matrix.asset }}
           if-no-files-found: error
 
   publish:
     name: publish release
     needs: build
-    if: github.event_name == 'push' || inputs.publish != 'false'
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish != 'false')
     runs-on: ubuntu-latest
     permissions:
       contents: write
