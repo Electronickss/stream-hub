@@ -17,6 +17,8 @@ pub enum ConfigError {
     InsecureFeedbackEndpoint(String),
     #[error("source path must be absolute or start with ~/: {0}")]
     InvalidSourcePath(String),
+    #[error("schedule lookahead must be between 1 and 30 days; found {0}")]
+    InvalidLookahead(u8),
     #[error("failed to read {path}: {source}")]
     Read {
         path: PathBuf,
@@ -118,6 +120,7 @@ impl Default for SourceConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScheduleConfig {
+    pub lookahead_days: u8,
     pub max_staleness_hours: u64,
     pub timeout_seconds: u64,
     pub max_response_bytes: u64,
@@ -126,10 +129,48 @@ pub struct ScheduleConfig {
 impl Default for ScheduleConfig {
     fn default() -> Self {
         Self {
+            lookahead_days: 7,
             max_staleness_hours: 48,
             timeout_seconds: 15,
             max_response_bytes: 16 * 1024 * 1024,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    #[default]
+    List,
+    Detail,
+    Grid,
+}
+
+impl ViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Detail => "detail",
+            Self::Grid => "grid",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewConfig {
+    pub mode: ViewMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssetConfig {
+    pub enabled: bool,
+}
+
+impl Default for AssetConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -154,6 +195,8 @@ pub struct Config {
     pub player: PlayerConfig,
     pub source: SourceConfig,
     pub schedule: ScheduleConfig,
+    pub view: ViewConfig,
+    pub assets: AssetConfig,
     pub feedback: Option<FeedbackConfig>,
 }
 
@@ -164,6 +207,8 @@ impl Default for Config {
             player: PlayerConfig::default(),
             source: SourceConfig::default(),
             schedule: ScheduleConfig::default(),
+            view: ViewConfig::default(),
+            assets: AssetConfig::default(),
             feedback: None,
         }
     }
@@ -176,6 +221,9 @@ impl Config {
                 found: self.version,
                 expected: CONFIG_VERSION,
             });
+        }
+        if !(1..=30).contains(&self.schedule.lookahead_days) {
+            return Err(ConfigError::InvalidLookahead(self.schedule.lookahead_days));
         }
         if let Some(feedback) = &self.feedback {
             feedback.validate()?;
@@ -234,6 +282,119 @@ pub fn write_default_config() -> Result<(), ConfigError> {
     fs::write(&path, body).map_err(|source| ConfigError::Write { path, source })
 }
 
+fn section<'a>(
+    root: &'a mut serde_yaml::Mapping,
+    name: &str,
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<&'a mut serde_yaml::Mapping> {
+    let key = serde_yaml::Value::String(name.to_owned());
+    let entry = root
+        .entry(key)
+        .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+    if entry.as_mapping_mut().is_none() {
+        warnings.push(format!(
+            "{}: replacing invalid {name:?} section with defaults",
+            path.display()
+        ));
+        *entry = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+    entry.as_mapping_mut()
+}
+
+fn sanitize_u64_field(
+    section: &mut serde_yaml::Mapping,
+    field: &str,
+    min: u64,
+    max: u64,
+    default: u64,
+    warnings: &mut Vec<String>,
+    path: &Path,
+) {
+    let key = serde_yaml::Value::String(field.to_owned());
+    let invalid = section.get(&key).is_some_and(|value| {
+        !value
+            .as_u64()
+            .is_some_and(|number| (min..=max).contains(&number))
+    });
+    if invalid {
+        warnings.push(format!(
+            "{}: invalid schedule.{field}; using {default}",
+            path.display()
+        ));
+        section.insert(key, serde_yaml::to_value(default).unwrap());
+    }
+}
+
+fn sanitize_config_values(raw: &mut serde_yaml::Value, warnings: &mut Vec<String>, path: &Path) {
+    let Some(root) = raw.as_mapping_mut() else {
+        return;
+    };
+    if let Some(schedule) = section(root, "schedule", path, warnings) {
+        let key = serde_yaml::Value::String("lookahead_days".to_owned());
+        let invalid = schedule
+            .get(&key)
+            .is_some_and(|value| !value.as_u64().is_some_and(|days| (1..=30).contains(&days)));
+        if schedule.get(&key).is_none() || invalid {
+            if invalid {
+                warnings.push(format!(
+                    "{}: invalid schedule.lookahead_days; using 7",
+                    path.display()
+                ));
+            }
+            schedule.insert(key, serde_yaml::to_value(7).unwrap());
+        }
+        sanitize_u64_field(schedule, "timeout_seconds", 1, 300, 15, warnings, path);
+        sanitize_u64_field(
+            schedule,
+            "max_response_bytes",
+            1,
+            64 * 1024 * 1024,
+            16 * 1024 * 1024,
+            warnings,
+            path,
+        );
+        sanitize_u64_field(
+            schedule,
+            "max_staleness_hours",
+            1,
+            8_760,
+            48,
+            warnings,
+            path,
+        );
+    }
+    if let Some(view) = section(root, "view", path, warnings) {
+        let key = serde_yaml::Value::String("mode".to_owned());
+        let invalid = view.get(&key).is_some_and(|value| {
+            !value
+                .as_str()
+                .is_some_and(|mode| matches!(mode, "list" | "detail" | "grid"))
+        });
+        if view.get(&key).is_none() || invalid {
+            if invalid {
+                warnings.push(format!("{}: invalid view.mode; using list", path.display()));
+            }
+            view.insert(key, serde_yaml::Value::String("list".to_owned()));
+        }
+    }
+    if let Some(assets) = section(root, "assets", path, warnings) {
+        let key = serde_yaml::Value::String("enabled".to_owned());
+        let invalid = assets
+            .get(&key)
+            .is_some_and(|value| value.as_bool().is_none());
+        if assets.get(&key).is_none() || invalid {
+            if invalid {
+                warnings.push(format!(
+                    "{}: invalid assets.enabled; using true",
+                    path.display()
+                ));
+            }
+            assets.insert(key, serde_yaml::to_value(true).unwrap());
+        }
+    }
+}
+
 fn unknown_keys(value: &serde_yaml::Value, known: &[&str]) -> Vec<String> {
     let Some(mapping) = value.as_mapping() else {
         return Vec::new();
@@ -256,7 +417,7 @@ pub fn load() -> Result<(Config, Vec<String>), ConfigError> {
         path: path.clone(),
         source,
     })?;
-    let raw: serde_yaml::Value =
+    let mut raw: serde_yaml::Value =
         serde_yaml::from_str(&body).map_err(|source| ConfigError::Parse {
             path: path.clone(),
             source,
@@ -264,13 +425,16 @@ pub fn load() -> Result<(Config, Vec<String>), ConfigError> {
     let mut warnings = Vec::new();
     for key in unknown_keys(
         &raw,
-        &["version", "player", "source", "schedule", "feedback"],
+        &[
+            "version", "player", "source", "schedule", "view", "assets", "feedback",
+        ],
     ) {
         warnings.push(format!(
             "{path:?}: ignoring unknown configuration key {key:?}"
         ));
     }
-    let config: Config = serde_yaml::from_str(&body).map_err(|source| ConfigError::Parse {
+    sanitize_config_values(&mut raw, &mut warnings, &path);
+    let config: Config = serde_yaml::from_value(raw).map_err(|source| ConfigError::Parse {
         path: path.clone(),
         source,
     })?;

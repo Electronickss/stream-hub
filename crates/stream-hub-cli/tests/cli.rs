@@ -19,7 +19,7 @@ fn cli() -> Command {
 fn version_flag_reports_crate_version() {
     let output = cli().arg("--version").output().unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("0.1.0"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(env!("CARGO_PKG_VERSION")));
 }
 
 #[test]

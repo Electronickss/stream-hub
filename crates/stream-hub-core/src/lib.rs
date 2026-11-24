@@ -7,5 +7,6 @@ pub mod playback;
 pub mod reports;
 pub mod schedule;
 pub mod source;
+pub mod team_assets;
 
 pub use error::{CoreError, Result};
