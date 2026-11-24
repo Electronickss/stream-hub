@@ -25,7 +25,7 @@
   - Passed locally: `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `openspec validate --all --strict`, `git diff --check`, and the macOS `--smoke-test`.
   - Not available locally: `cargo audit` and `cargo deny check` are not installed; CI runs both on ubuntu-latest.
 - [ ] 4.2 Verify in a packaged app that saving a path refreshes candidates without restarting
-- [ ] 4.3 Record regression test names and verification evidence in the PR description
+- [x] 4.3 Record regression test names and verification evidence in the PR description (PR #7)
 
 ## 5. Fix regressions found during verification
 
