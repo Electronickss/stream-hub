@@ -1,14 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::c_void;
+use std::io::Cursor;
 use std::ptr::NonNull;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local, Utc};
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use tokio::runtime::Runtime;
 
-use stream_hub_core::config::{self, Config};
+use stream_hub_core::config::{self, Config, ViewMode};
 use stream_hub_core::discovery::{self, ReqwestDiscoveryHttpClient};
 use stream_hub_core::layout::{
     self, Display, LayoutMode, LayoutRecord, LayoutState, Placement, PlacementStatus, Rect,
@@ -18,9 +20,10 @@ use stream_hub_core::mpv_ipc;
 use stream_hub_core::playback::{self, LaunchRequest, LaunchedPlayer, PlayerManager};
 use stream_hub_core::reports;
 use stream_hub_core::schedule::{
-    self, ReqwestScheduleHttpClient, ScheduleProvider, ScheduleSnapshot,
+    self, CacheState, ReqwestScheduleHttpClient, ScheduleProvider, ScheduleSnapshot,
 };
 use stream_hub_core::source::{self, Candidate, ChannelKind};
+use stream_hub_core::team_assets::{self, TeamAssets};
 
 pub fn run() -> Result<(), String> {
     run_with_args(&env::args().collect::<Vec<_>>())
@@ -50,6 +53,413 @@ pub fn apply_source_path_input(config: &mut Config, input: &str) -> Result<Strin
     match &config.source.path {
         Some(path) => Ok(format!("Source file saved: {}", path.display())),
         None => Ok("Source file cleared; no source file is configured".to_owned()),
+    }
+}
+
+pub fn apply_lookahead_input(config: &mut Config, input: &str) -> Result<String, String> {
+    let days = input
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| "lookahead must be a whole number from 1 to 30 days".to_owned())?;
+    if !(1..=30).contains(&days) {
+        return Err("lookahead must be a whole number from 1 to 30 days".to_owned());
+    }
+    let mut updated = config.clone();
+    updated.schedule.lookahead_days = days;
+    config::save(&updated).map_err(|error| error.to_string())?;
+    *config = updated;
+    Ok(format!("Lookahead saved: {days} days"))
+}
+
+pub fn apply_view_mode_input(config: &mut Config, mode: ViewMode) -> Result<String, String> {
+    let mut updated = config.clone();
+    updated.view.mode = mode;
+    config::save(&updated).map_err(|error| error.to_string())?;
+    *config = updated;
+    Ok(format!("Default view saved: {}", mode.as_str()))
+}
+
+pub fn apply_asset_toggle(config: &mut Config, enabled: bool) -> Result<String, String> {
+    let mut updated = config.clone();
+    updated.assets.enabled = enabled;
+    config::save(&updated).map_err(|error| error.to_string())?;
+    *config = updated;
+    Ok(format!(
+        "Team assets {}",
+        if enabled { "enabled" } else { "disabled" }
+    ))
+}
+
+pub fn status_text(
+    visible: usize,
+    total: usize,
+    candidates: usize,
+    days: u8,
+    schedule_stale: bool,
+) -> String {
+    format!(
+        "Loaded {visible} games in the next {days} days ({total} total) and {candidates} candidates{}",
+        if schedule_stale {
+            " (schedule is stale)"
+        } else {
+            ""
+        }
+    )
+}
+
+pub fn games_for_lookahead(
+    games: &[schedule::Game],
+    now: DateTime<Utc>,
+    days: u8,
+) -> Vec<schedule::Game> {
+    schedule::games_in_lookahead(games, now, days)
+}
+
+pub fn game_summary_text(game: &schedule::Game) -> String {
+    let kickoff = game
+        .kickoff_utc
+        .with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string();
+    format!(
+        "{kickoff} {} at {} — week {} {}",
+        game.away_team, game.home_team, game.week, game.game_type
+    )
+}
+
+pub fn detail_view_lines(game: &schedule::Game, candidates: &[Candidate]) -> Vec<String> {
+    let mut lines = vec![
+        format!("Game: {}", game.game_id),
+        game_summary_text(game),
+        format!(
+            "Season {} week {} ({})",
+            game.season, game.week, game.game_type
+        ),
+        format!("Home: {}", game.home_team),
+        format!("Away: {}", game.away_team),
+    ];
+    for candidate in candidates {
+        lines.push(format!(
+            "{}: {} ({:?})",
+            candidate.label, candidate.reason, candidate.health
+        ));
+    }
+    lines
+}
+
+pub fn grid_group_labels(games: &[schedule::Game]) -> Vec<String> {
+    let mut labels = Vec::new();
+    for game in games {
+        let label = game
+            .kickoff_utc
+            .with_timezone(&Local)
+            .date_naive()
+            .to_string();
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+pub fn grid_card_label(game: &schedule::Game) -> String {
+    format!(
+        "{} — {} at {} (week {})",
+        game.kickoff_utc.with_timezone(&Local).format("%H:%M"),
+        game.away_team,
+        game.home_team,
+        game.week
+    )
+}
+
+pub fn schedule_view_summary(games: &[schedule::Game], mode: ViewMode) -> String {
+    format!("{} view: {} games", mode.as_str(), games.len())
+}
+
+pub fn detail_empty_message() -> &'static str {
+    "Select a game from the list or grid to inspect it."
+}
+
+pub fn detail_without_candidates_message() -> &'static str {
+    "No stream candidates are configured for this game; other games remain playable."
+}
+
+pub fn grid_card_width() -> f32 {
+    180.0
+}
+
+pub fn team_label_text(abbreviation: &str) -> String {
+    team_assets::normalize_abbreviation(abbreviation)
+}
+
+pub fn settings_option_labels() -> Vec<&'static str> {
+    vec![
+        "Settings",
+        "Source file",
+        "Lookahead days",
+        "Default view mode",
+        "Team assets",
+    ]
+}
+
+pub fn interactive_control_labels() -> Vec<&'static str> {
+    let mut labels = settings_option_labels();
+    labels.extend([
+        "Refresh schedule and sources",
+        "Watch",
+        "Watch NFL RedZone",
+        "List",
+        "Detail",
+        "Grid",
+        "Apply lookahead",
+        "Refresh assets",
+        "Inspect",
+        "Launch",
+        "Save",
+        "Clear",
+        "Stop",
+    ]);
+    labels
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GridAction {
+    Inspect(String),
+    Watch(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsControlState {
+    pub source_path_input: String,
+    pub lookahead_input: String,
+    pub view_mode: ViewMode,
+    pub assets_enabled: bool,
+    pub save_source: bool,
+    pub clear_source: bool,
+    pub apply_lookahead: bool,
+    pub refresh_assets: bool,
+    pub pending_mode: Option<ViewMode>,
+    pub pending_assets: Option<bool>,
+}
+
+impl Default for SettingsControlState {
+    fn default() -> Self {
+        Self {
+            source_path_input: String::new(),
+            lookahead_input: "7".into(),
+            view_mode: ViewMode::List,
+            assets_enabled: true,
+            save_source: false,
+            clear_source: false,
+            apply_lookahead: false,
+            refresh_assets: false,
+            pending_mode: None,
+            pending_assets: None,
+        }
+    }
+}
+
+fn render_team_chip(
+    ui: &mut egui::Ui,
+    assets: &TeamAssets,
+    texture_cache: &mut HashMap<String, egui::TextureHandle>,
+    abbreviation: &str,
+) {
+    let abbreviation = team_assets::normalize_abbreviation(abbreviation);
+    let color = assets
+        .get(&abbreviation)
+        .and_then(|asset| asset.primary_color.clone());
+    let logo = texture_for_asset(ui.ctx(), assets, &abbreviation, "logo", texture_cache);
+    let wordmark = texture_for_asset(ui.ctx(), assets, &abbreviation, "wordmark", texture_cache);
+    ui.horizontal(|ui| {
+        if let Some(logo) = logo {
+            ui.add(egui::Image::from_texture(&logo).max_size(egui::vec2(22.0, 22.0)));
+        }
+        if let Some(wordmark) = wordmark {
+            ui.add(egui::Image::from_texture(&wordmark).max_size(egui::vec2(80.0, 22.0)));
+        }
+        let text = team_label_text(&abbreviation);
+        if let Some(color) = color.and_then(|value| color32_from_hex(&value)) {
+            ui.colored_label(color, text);
+        } else {
+            ui.label(text);
+        }
+    });
+}
+
+pub fn render_game_grid<F>(
+    ui: &mut egui::Ui,
+    games: &[schedule::Game],
+    assets: &TeamAssets,
+    texture_cache: &mut HashMap<String, egui::TextureHandle>,
+    mut on_action: F,
+) where
+    F: FnMut(GridAction),
+{
+    egui::ScrollArea::vertical()
+        .max_height(320.0)
+        .show(ui, |ui| {
+            for day in grid_group_labels(games) {
+                ui.heading(day.clone());
+                ui.horizontal_wrapped(|ui| {
+                    for game in games.iter().filter(|game| {
+                        game.kickoff_utc
+                            .with_timezone(&Local)
+                            .date_naive()
+                            .to_string()
+                            == day
+                    }) {
+                        ui.group(|ui| {
+                            ui.set_min_width(grid_card_width());
+                            ui.vertical(|ui| {
+                                render_team_chip(ui, assets, texture_cache, &game.away_team);
+                                render_team_chip(ui, assets, texture_cache, &game.home_team);
+                                if ui.button(grid_card_label(game)).clicked() {
+                                    on_action(GridAction::Watch(game.game_id.clone()));
+                                }
+                                if ui.button("Inspect").clicked() {
+                                    on_action(GridAction::Inspect(game.game_id.clone()));
+                                }
+                                if ui.button("Watch").clicked() {
+                                    on_action(GridAction::Watch(game.game_id.clone()));
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+        });
+}
+
+pub fn render_settings_controls(ui: &mut egui::Ui, state: &mut SettingsControlState) {
+    ui.collapsing("Settings", |ui| {
+        ui.horizontal(|ui| {
+            let source_label = ui.label("Source file:");
+            ui.text_edit_singleline(&mut state.source_path_input)
+                .labelled_by(source_label.id);
+            state.save_source = ui.button("Save").clicked();
+            state.clear_source = ui.button("Clear").clicked();
+        });
+        ui.label("Use an absolute path or ~/path. The file is read again on refresh.");
+        ui.horizontal(|ui| {
+            let lookahead_label = ui.label("Lookahead days:");
+            ui.text_edit_singleline(&mut state.lookahead_input)
+                .labelled_by(lookahead_label.id);
+            state.apply_lookahead = ui.button("Apply lookahead").clicked();
+        });
+        ui.label("Accepted range: 1 to 30 days, using local dates.");
+        ui.horizontal(|ui| {
+            ui.label("Default view mode:");
+            if ui
+                .radio_value(&mut state.view_mode, ViewMode::List, "List")
+                .union(ui.radio_value(&mut state.view_mode, ViewMode::Detail, "Detail"))
+                .union(ui.radio_value(&mut state.view_mode, ViewMode::Grid, "Grid"))
+                .clicked()
+            {
+                state.pending_mode = Some(state.view_mode);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut state.assets_enabled, "Team assets")
+                .clicked()
+            {
+                state.pending_assets = Some(state.assets_enabled);
+            }
+            state.refresh_assets = ui.button("Refresh assets").clicked();
+        });
+    });
+}
+
+pub fn stale_warning_text(assets: &TeamAssets) -> Option<String> {
+    assets
+        .is_stale()
+        .then(|| "Team assets are stale; showing last good cache".to_owned())
+}
+
+pub fn asset_texture_key(abbreviation: &str, kind: &str) -> String {
+    format!(
+        "{}-{kind}",
+        team_assets::normalize_abbreviation(abbreviation)
+    )
+}
+
+pub fn color32_from_hex(value: &str) -> Option<egui::Color32> {
+    let trimmed = value.trim().trim_start_matches('#');
+    let expanded;
+    let hex = if trimmed.len() == 3 {
+        expanded = trimmed
+            .bytes()
+            .flat_map(|byte| [byte, byte])
+            .collect::<Vec<u8>>();
+        std::str::from_utf8(&expanded).ok()?
+    } else {
+        trimmed
+    };
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let red = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let green = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let blue = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(egui::Color32::from_rgb(red, green, blue))
+}
+
+pub const MAX_ASSET_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ASSET_TEXTURE_DIMENSION: u32 = 1024;
+
+pub fn asset_bytes_within_limits(bytes: &[u8]) -> bool {
+    if bytes.len() > MAX_ASSET_SOURCE_BYTES {
+        return false;
+    }
+    let Ok(dimensions) = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(image::ImageError::IoError)
+        .and_then(|reader| reader.into_dimensions())
+    else {
+        return false;
+    };
+    dimensions.0 <= MAX_ASSET_TEXTURE_DIMENSION && dimensions.1 <= MAX_ASSET_TEXTURE_DIMENSION
+}
+
+pub fn texture_for_asset(
+    ctx: &egui::Context,
+    assets: &TeamAssets,
+    abbreviation: &str,
+    kind: &str,
+    cache: &mut HashMap<String, egui::TextureHandle>,
+) -> Option<egui::TextureHandle> {
+    let asset = assets.get(abbreviation)?;
+    let path = match kind {
+        "logo" => asset.logo.as_ref(),
+        "wordmark" => asset.wordmark.as_ref(),
+        _ => None,
+    }?;
+    let key = asset_texture_key(abbreviation, kind);
+    if let Some(texture) = cache.get(&key) {
+        return Some(texture.clone());
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if !asset_bytes_within_limits(&bytes) {
+        return None;
+    }
+    let image = egui_extras::image::load_image_bytes(&bytes).ok()?;
+    let texture = ctx.load_texture(
+        format!("team-asset-{key}"),
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    cache.insert(key, texture.clone());
+    Some(texture)
+}
+
+pub fn empty_assets() -> TeamAssets {
+    TeamAssets {
+        teams: BTreeMap::new(),
+        fetched_at: Utc::now(),
+        cache_state: CacheState::Fresh,
+        served_from_cache: false,
+        warnings: Vec::new(),
     }
 }
 
@@ -165,16 +575,7 @@ pub fn games_for_upcoming_window(
     games: &[schedule::Game],
     now: DateTime<Utc>,
 ) -> Vec<schedule::Game> {
-    let local_today = now.with_timezone(&Local).date_naive();
-    let end = local_today + chrono::Duration::days(7);
-    games
-        .iter()
-        .filter(|game| {
-            let kickoff_day = game.kickoff_utc.with_timezone(&Local).date_naive();
-            kickoff_day >= local_today && kickoff_day <= end
-        })
-        .cloned()
-        .collect()
+    games_for_lookahead(games, now, 7)
 }
 
 pub fn redzone_control_available(
@@ -350,8 +751,15 @@ struct App {
     players: PlayerManager,
     active: BTreeMap<String, ActiveWindow>,
     source_path_input: String,
+    lookahead_input: String,
+    view_mode: ViewMode,
+    selected_game_id: String,
+    assets: TeamAssets,
+    texture_cache: HashMap<String, egui::TextureHandle>,
     config_warnings: Vec<String>,
     last_display_check: Instant,
+    refresh_task: Option<JoinHandle<Result<LoadedData, String>>>,
+    refresh_notice: Option<String>,
 }
 
 impl App {
@@ -369,6 +777,8 @@ impl App {
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let lookahead_input = config.schedule.lookahead_days.to_string();
+        let view_mode = config.view.mode;
         let mut app = Self {
             runtime,
             players: PlayerManager::new(config.player.clone()),
@@ -386,39 +796,134 @@ impl App {
             layout_state,
             active: BTreeMap::new(),
             source_path_input,
+            lookahead_input,
+            view_mode,
+            selected_game_id: String::new(),
+            assets: empty_assets(),
+            texture_cache: HashMap::new(),
             config_warnings: warnings,
             last_display_check: Instant::now() - Duration::from_secs(2),
+            refresh_task: None,
+            refresh_notice: None,
         };
         app.refresh();
         Ok(app)
     }
 
     fn refresh(&mut self) {
-        match self.runtime.block_on(load_data(&self.config)) {
+        self.start_refresh(None);
+    }
+
+    fn refresh_with_notice(&mut self, notice: impl Into<String>) {
+        self.start_refresh(Some(notice.into()));
+    }
+
+    fn start_refresh(&mut self, notice: Option<String>) {
+        self.texture_cache.clear();
+        if self
+            .refresh_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            self.status = "Refresh already in progress...".into();
+            return;
+        }
+        if let Some(task) = self.refresh_task.take() {
+            let _ = task.join();
+        }
+        let config = self.config.clone();
+        self.refresh_task = Some(std::thread::spawn(move || {
+            let runtime = match Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(error) => return Err(error.to_string()),
+            };
+            runtime.block_on(load_data(&config))
+        }));
+        self.refresh_notice = notice;
+        self.status = match &self.refresh_notice {
+            Some(notice) => format!("{notice}; Refreshing schedule and sources..."),
+            None => "Refreshing schedule and sources...".into(),
+        };
+    }
+
+    fn poll_refresh(&mut self) {
+        if !self
+            .refresh_task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            return;
+        }
+        let task = self.refresh_task.take().expect("finished refresh task");
+        let result = match task.join() {
+            Ok(result) => result,
+            Err(_) => Err("refresh thread panicked".into()),
+        };
+        self.apply_loaded(result);
+    }
+
+    fn apply_loaded(&mut self, result: Result<LoadedData, String>) {
+        let notice = self.refresh_notice.take();
+        let mut status = match result {
             Ok(loaded) => {
-                let visible_games = games_for_upcoming_window(&loaded.games, Utc::now());
+                let days = self.config.schedule.lookahead_days;
+                let visible_games = games_for_lookahead(&loaded.games, Utc::now(), days);
                 let total_games = loaded.games.len();
                 self.games = visible_games;
                 self.candidates = loaded.candidates;
                 self.redzone_available = loaded.redzone_available;
-                self.warnings = combine_warnings(&self.config_warnings, loaded.warnings);
+                self.assets = loaded.assets;
+                if !self
+                    .games
+                    .iter()
+                    .any(|game| game.game_id == self.selected_game_id)
+                {
+                    self.selected_game_id = self
+                        .games
+                        .first()
+                        .map(|game| game.game_id.clone())
+                        .unwrap_or_default();
+                }
+                let mut warnings = loaded.warnings;
+                warnings.extend(self.assets.warnings.clone());
+                if let Some(warning) = stale_warning_text(&self.assets) {
+                    warnings.push(warning);
+                }
+                self.warnings = combine_warnings(&self.config_warnings, warnings);
                 let stale = loaded.snapshot.is_stale();
-                self.status = format!(
-                    "Loaded {} games in the next 7 days ({} total) and {} candidates{}",
-                    self.games.len(),
-                    total_games,
-                    self.candidates.len(),
-                    if stale { " (schedule is stale)" } else { "" }
-                );
+                format!(
+                    "{}; {}",
+                    status_text(
+                        self.games.len(),
+                        total_games,
+                        self.candidates.len(),
+                        days,
+                        stale
+                    ),
+                    self.assets.summary()
+                )
             }
             Err(error) => {
-                self.status = format!("Could not load schedule or sources: {error}");
                 self.games.clear();
                 self.candidates.clear();
                 self.redzone_available = false;
+                self.assets = empty_assets();
+                self.selected_game_id.clear();
                 self.warnings = self.config_warnings.clone();
+                format!("Could not load schedule or sources: {error}")
             }
+        };
+        if let Some(notice) = notice {
+            status = format!("{notice}; {status}");
         }
+        self.status = status;
+    }
+
+    fn reload_config_warnings(&mut self) {
+        self.config_warnings = match config::load() {
+            Ok((_, warnings)) => warnings,
+            Err(_) => Vec::new(),
+        };
     }
 
     fn save_source_path(&mut self) {
@@ -430,9 +935,50 @@ impl App {
                 return;
             }
         };
-        self.config_warnings.clear();
-        self.refresh();
+        self.reload_config_warnings();
+        self.refresh_with_notice(status);
+    }
+
+    fn save_lookahead(&mut self) {
+        let input = self.lookahead_input.clone();
+        let status = match apply_lookahead_input(&mut self.config, &input) {
+            Ok(status) => status,
+            Err(error) => {
+                self.status = format!("Could not save lookahead: {error}");
+                return;
+            }
+        };
+        self.reload_config_warnings();
+        self.refresh_with_notice(status);
+    }
+
+    fn save_view_mode(&mut self, mode: ViewMode) {
+        let status = match apply_view_mode_input(&mut self.config, mode) {
+            Ok(status) => status,
+            Err(error) => {
+                self.status = format!("Could not save view mode: {error}");
+                return;
+            }
+        };
+        self.view_mode = mode;
+        self.reload_config_warnings();
         self.status = format!("{status}; {}", self.status);
+    }
+
+    fn set_assets_enabled(&mut self, enabled: bool) {
+        let status = match apply_asset_toggle(&mut self.config, enabled) {
+            Ok(status) => status,
+            Err(error) => {
+                self.status = format!("Could not save team asset setting: {error}");
+                return;
+            }
+        };
+        self.reload_config_warnings();
+        self.refresh_with_notice(status);
+    }
+
+    fn refresh_assets(&mut self) {
+        self.refresh_with_notice("Team assets refreshed");
     }
 
     fn watch_game(&mut self, game_id: &str) {
@@ -730,12 +1276,139 @@ impl App {
     }
 }
 
+impl App {
+    fn team_chip(&mut self, ui: &mut egui::Ui, abbreviation: &str) {
+        render_team_chip(ui, &self.assets, &mut self.texture_cache, abbreviation);
+    }
+
+    fn ui_game_list(&mut self, ui: &mut egui::Ui) {
+        let games = self.games.clone();
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for game in games {
+                    ui.horizontal(|ui| {
+                        self.team_chip(ui, &game.away_team);
+                        self.team_chip(ui, &game.home_team);
+                        if ui.button(game_summary_text(&game)).clicked() {
+                            self.watch_game(&game.game_id);
+                        }
+                        if ui.button("Inspect").clicked() {
+                            self.selected_game_id = game.game_id.clone();
+                            self.save_view_mode(ViewMode::Detail);
+                        }
+                        if ui.button("Watch").clicked() {
+                            self.watch_game(&game.game_id);
+                        }
+                    });
+                }
+            });
+    }
+
+    fn ui_game_detail(&mut self, ui: &mut egui::Ui) {
+        let Some(game) = self
+            .games
+            .iter()
+            .find(|game| game.game_id == self.selected_game_id)
+            .cloned()
+        else {
+            ui.label(detail_empty_message());
+            return;
+        };
+        ui.horizontal(|ui| {
+            self.team_chip(ui, &game.away_team);
+            self.team_chip(ui, &game.home_team);
+        });
+        let candidates: Vec<Candidate> = self
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.game_id == game.game_id)
+            .cloned()
+            .collect();
+        for line in detail_view_lines(&game, &candidates) {
+            ui.label(line);
+        }
+        if candidates.is_empty() {
+            ui.label(detail_without_candidates_message());
+            return;
+        }
+        for candidate in candidates {
+            let label = candidate.label.clone();
+            let reason = candidate.reason.clone();
+            let id = candidate.id.clone();
+            ui.horizontal(|ui| {
+                ui.label(format!("{label}: {reason}"));
+                if ui.button("Launch").clicked() {
+                    self.launch_candidate(candidate.clone(), &id);
+                }
+            });
+        }
+    }
+
+    fn ui_game_grid(&mut self, ui: &mut egui::Ui) {
+        let games = self.games.clone();
+        let assets = self.assets.clone();
+        let mut texture_cache = std::mem::take(&mut self.texture_cache);
+        render_game_grid(
+            ui,
+            &games,
+            &assets,
+            &mut texture_cache,
+            |action| match action {
+                GridAction::Inspect(game_id) => {
+                    self.selected_game_id = game_id;
+                    self.save_view_mode(ViewMode::Detail);
+                }
+                GridAction::Watch(game_id) => self.watch_game(&game_id),
+            },
+        );
+        self.texture_cache = texture_cache;
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let mut controls = SettingsControlState {
+            source_path_input: self.source_path_input.clone(),
+            lookahead_input: self.lookahead_input.clone(),
+            view_mode: self.view_mode,
+            assets_enabled: self.config.assets.enabled,
+            ..SettingsControlState::default()
+        };
+        render_settings_controls(ui, &mut controls);
+        self.source_path_input = controls.source_path_input;
+        self.lookahead_input = controls.lookahead_input;
+        self.view_mode = controls.view_mode;
+        if controls.clear_source {
+            self.source_path_input.clear();
+        }
+        if controls.save_source || controls.clear_source {
+            self.save_source_path();
+        }
+        if controls.apply_lookahead {
+            self.save_lookahead();
+        }
+        if let Some(mode) = controls.pending_mode {
+            self.save_view_mode(mode);
+        }
+        if let Some(enabled) = controls.pending_assets {
+            self.set_assets_enabled(enabled);
+        }
+        if controls.refresh_assets {
+            self.refresh_assets();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.poll_refresh();
         self.check_display_topology(frame);
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Games");
             ui.label(&self.status);
+            if let Some(warning) = stale_warning_text(&self.assets) {
+                ui.label(warning);
+            }
+            ui.label(schedule_view_summary(&self.games, self.view_mode));
             if ui.button("Refresh schedule and sources").clicked() {
                 self.refresh();
             }
@@ -793,42 +1466,20 @@ impl eframe::App for App {
                 ));
             }
             ui.separator();
-            ui.heading("Sources");
-            let mut save_clicked = false;
-            let mut clear_clicked = false;
-            ui.horizontal(|ui| {
-                ui.label("Source file:");
-                ui.text_edit_singleline(&mut self.source_path_input);
-                save_clicked = ui.button("Save").clicked();
-                clear_clicked = ui.button("Clear").clicked();
-            });
-            ui.label("Use an absolute path or ~/path. The file is read again on refresh.");
-            if clear_clicked {
-                self.source_path_input.clear();
-            }
-            if save_clicked || clear_clicked {
-                self.save_source_path();
-            }
+            self.ui_settings(ui);
             ui.separator();
             if self.redzone_available && ui.button("Watch NFL RedZone").clicked() {
                 self.watch_redzone();
             }
             if self.games.is_empty() {
                 ui.label("No games in the current schedule window.");
+            } else {
+                match self.view_mode {
+                    ViewMode::List => self.ui_game_list(ui),
+                    ViewMode::Detail => self.ui_game_detail(ui),
+                    ViewMode::Grid => self.ui_game_grid(ui),
+                }
             }
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .show(ui, |ui| {
-                    for game in self.games.clone() {
-                        let label = format!(
-                            "{} {} at {} — week {} {}",
-                            game.gameday, game.away_team, game.home_team, game.week, game.game_type
-                        );
-                        if ui.button(label).clicked() {
-                            self.watch_game(&game.game_id);
-                        }
-                    }
-                });
             ui.separator();
             ui.heading("Active windows");
             if self.active.is_empty() {
@@ -927,6 +1578,7 @@ struct LoadedData {
     redzone_available: bool,
     warnings: Vec<String>,
     snapshot: ScheduleSnapshot,
+    assets: TeamAssets,
 }
 
 async fn load_data(config: &Config) -> Result<LoadedData, String> {
@@ -986,6 +1638,24 @@ async fn load_data(config: &Config) -> Result<LoadedData, String> {
         warnings.extend(discovered.warnings);
         candidates.extend(discovered.candidates);
     }
+    let assets = if config.assets.enabled {
+        let http = team_assets::ReqwestTeamAssetsHttpClient::new(std::time::Duration::from_secs(
+            config.schedule.timeout_seconds,
+        ))
+        .map_err(|error| error.to_string())?;
+        let provider = team_assets::NflTeamAssetsProvider::with_defaults(
+            http,
+            config::cache_dir(),
+            config.schedule.clone(),
+        );
+        provider.fetch().await.map_err(|error| error.to_string())?
+    } else {
+        let mut disabled = empty_assets();
+        disabled
+            .warnings
+            .push("team assets are disabled in Settings".to_owned());
+        disabled
+    };
     let reports = reports::load().map_err(|error| error.to_string())?;
     reports::apply_to_candidates(&reports, &mut candidates);
     let mut matched = source::match_candidates(candidates, &snapshot.games, &mut warnings);
@@ -997,6 +1667,7 @@ async fn load_data(config: &Config) -> Result<LoadedData, String> {
         redzone_available,
         warnings,
         snapshot,
+        assets,
     })
 }
 
