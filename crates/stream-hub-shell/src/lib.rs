@@ -41,6 +41,18 @@ pub fn run_with_args(args: &[String]) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+pub fn apply_source_path_input(config: &mut Config, input: &str) -> Result<String, String> {
+    let path = config::source_path_from_input(input).map_err(|error| error.to_string())?;
+    let mut updated = config.clone();
+    updated.source.path = path;
+    config::save(&updated).map_err(|error| error.to_string())?;
+    *config = updated;
+    match &config.source.path {
+        Some(path) => Ok(format!("Source file saved: {}", path.display())),
+        None => Ok("Source file cleared; no source file is configured".to_owned()),
+    }
+}
+
 fn smoke_test() -> Result<(), String> {
     let (config, warnings) = config::load().map_err(|error| error.to_string())?;
     let state = layout::load_state().map_err(|error| error.to_string())?;
@@ -337,6 +349,8 @@ struct App {
     layout_state: LayoutState,
     players: PlayerManager,
     active: BTreeMap<String, ActiveWindow>,
+    source_path_input: String,
+    config_warnings: Vec<String>,
     last_display_check: Instant,
 }
 
@@ -349,6 +363,12 @@ impl App {
         let selected_display = layout::primary_display(&displays)
             .map(|display| display.id.clone())
             .unwrap_or_default();
+        let source_path_input = config
+            .source
+            .path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut app = Self {
             runtime,
             players: PlayerManager::new(config.player.clone()),
@@ -356,7 +376,7 @@ impl App {
             games: Vec::new(),
             candidates: Vec::new(),
             redzone_available: false,
-            warnings,
+            warnings: Vec::new(),
             status: "Loading schedule and sources...".into(),
             displays,
             displays_initialized: false,
@@ -365,6 +385,8 @@ impl App {
             native_display,
             layout_state,
             active: BTreeMap::new(),
+            source_path_input,
+            config_warnings: warnings,
             last_display_check: Instant::now() - Duration::from_secs(2),
         };
         app.refresh();
@@ -379,7 +401,7 @@ impl App {
                 self.games = visible_games;
                 self.candidates = loaded.candidates;
                 self.redzone_available = loaded.redzone_available;
-                self.warnings.extend(loaded.warnings);
+                self.warnings = combine_warnings(&self.config_warnings, loaded.warnings);
                 let stale = loaded.snapshot.is_stale();
                 self.status = format!(
                     "Loaded {} games in the next 7 days ({} total) and {} candidates{}",
@@ -394,8 +416,23 @@ impl App {
                 self.games.clear();
                 self.candidates.clear();
                 self.redzone_available = false;
+                self.warnings = self.config_warnings.clone();
             }
         }
+    }
+
+    fn save_source_path(&mut self) {
+        let input = self.source_path_input.clone();
+        let status = match apply_source_path_input(&mut self.config, &input) {
+            Ok(status) => status,
+            Err(error) => {
+                self.status = format!("Could not save source path: {error}");
+                return;
+            }
+        };
+        self.config_warnings.clear();
+        self.refresh();
+        self.status = format!("{status}; {}", self.status);
     }
 
     fn watch_game(&mut self, game_id: &str) {
@@ -756,6 +793,23 @@ impl eframe::App for App {
                 ));
             }
             ui.separator();
+            ui.heading("Sources");
+            let mut save_clicked = false;
+            let mut clear_clicked = false;
+            ui.horizontal(|ui| {
+                ui.label("Source file:");
+                ui.text_edit_singleline(&mut self.source_path_input);
+                save_clicked = ui.button("Save").clicked();
+                clear_clicked = ui.button("Clear").clicked();
+            });
+            ui.label("Use an absolute path or ~/path. The file is read again on refresh.");
+            if clear_clicked {
+                self.source_path_input.clear();
+            }
+            if save_clicked || clear_clicked {
+                self.save_source_path();
+            }
+            ui.separator();
             if self.redzone_available && ui.button("Watch NFL RedZone").clicked() {
                 self.watch_redzone();
             }
@@ -861,6 +915,12 @@ impl eframe::App for App {
     }
 }
 
+fn combine_warnings(config_warnings: &[String], loaded_warnings: Vec<String>) -> Vec<String> {
+    let mut warnings = config_warnings.to_vec();
+    warnings.extend(loaded_warnings);
+    warnings
+}
+
 struct LoadedData {
     games: Vec<schedule::Game>,
     candidates: Vec<Candidate>,
@@ -947,5 +1007,24 @@ mod tests {
     #[test]
     fn displays_from_headless_frame_are_empty() {
         assert!(displays_from_frame(&eframe::Frame::_new_kittest()).is_empty());
+    }
+
+    #[test]
+    fn refresh_replaces_source_warnings_without_dropping_config_warnings() {
+        let config_warnings = vec!["config.yaml: ignoring unknown configuration key".into()];
+        let first = combine_warnings(
+            &config_warnings,
+            vec!["no source file at \"old.yaml\"".into()],
+        );
+        let second = combine_warnings(
+            &config_warnings,
+            vec!["no source file at \"new.yaml\"".into()],
+        );
+
+        assert!(first.iter().any(|w| w.contains("old.yaml")));
+        assert_eq!(second.len(), 2);
+        assert!(second.iter().any(|w| w.contains("config.yaml")));
+        assert!(second.iter().any(|w| w.contains("new.yaml")));
+        assert!(!second.iter().any(|w| w.contains("old.yaml")));
     }
 }

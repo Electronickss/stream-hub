@@ -1,3 +1,4 @@
+use std::fs;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 
@@ -6,6 +7,7 @@ use raw_window_handle::{
     AppKitDisplayHandle, RawDisplayHandle, WaylandDisplayHandle, WindowsDisplayHandle,
     XlibDisplayHandle,
 };
+use stream_hub_core::config;
 use stream_hub_core::layout::{Display, Rect, WindowBackendKind};
 use stream_hub_core::source::{
     Candidate, CandidateHealth, CandidateOrigin, ChannelKind, REDZONE_GAME_ID,
@@ -22,6 +24,54 @@ fn smoke_test_creates_os_state_without_network() {
     unsafe { std::env::remove_var("STREAM_HUB_DATA_DIR") };
     result.unwrap();
     assert!(temp.path().join("stream-hub/config.yaml").exists());
+}
+
+#[test]
+fn source_path_save_persists_config() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
+    config::write_default_config().unwrap();
+    let (mut current, _) = config::load().unwrap();
+    let source_file = temp.path().join("streams.yaml");
+    fs::write(&source_file, "version: 1\nstreams: []\n").unwrap();
+
+    let status =
+        stream_hub_shell::apply_source_path_input(&mut current, source_file.to_str().unwrap())
+            .unwrap();
+
+    assert!(status.contains("Source file saved"));
+    assert_eq!(current.source.path.as_deref(), Some(source_file.as_path()));
+    let (reloaded, _) = config::load().unwrap();
+    assert_eq!(reloaded.source.path.as_deref(), Some(source_file.as_path()));
+    unsafe { std::env::remove_var("STREAM_HUB_DATA_DIR") };
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_source_path_save_leaves_config_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
+    config::write_default_config().unwrap();
+    let (mut current, _) = config::load().unwrap();
+    let original = current.clone();
+    let config_path = temp.path().join("stream-hub/config.yaml");
+    let mut readonly = fs::metadata(&config_path).unwrap().permissions();
+    readonly.set_mode(0o444);
+    fs::set_permissions(&config_path, readonly).unwrap();
+
+    let result = stream_hub_shell::apply_source_path_input(&mut current, "/tmp/streams.yaml");
+
+    let mut writable = fs::metadata(&config_path).unwrap().permissions();
+    writable.set_mode(0o644);
+    fs::set_permissions(&config_path, writable).unwrap();
+    unsafe { std::env::remove_var("STREAM_HUB_DATA_DIR") };
+
+    assert!(result.is_err());
+    assert_eq!(current, original);
 }
 
 #[test]

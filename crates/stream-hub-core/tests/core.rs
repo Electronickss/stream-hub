@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use chrono_tz::US::Pacific;
-use stream_hub_core::config::{self, PlayerCommand, PlayerConfig, ScheduleConfig, SourceConfig};
+use stream_hub_core::config::{
+    self, ConfigError, PlayerCommand, PlayerConfig, ScheduleConfig, SourceConfig,
+};
 use stream_hub_core::discovery::{self, DiscoveryHttpClient, DiscoveryHttpResponse};
 use stream_hub_core::layout::{
     self, Display, LayoutMode, LayoutRecord, LayoutState, PlacementStatus, Rect, WindowBackendKind,
@@ -955,4 +957,33 @@ fn layout_state_persists_and_restores() {
     layout::save_state(&state).unwrap();
     assert_eq!(layout::load_state().unwrap(), state);
     clear_data_root();
+}
+
+#[test]
+fn source_path_from_input_accepts_absolute_and_tilde_paths() {
+    let absolute = std::env::temp_dir().join("streams.yaml");
+    let input = absolute.to_string_lossy();
+    assert_eq!(
+        config::source_path_from_input(&input).unwrap(),
+        Some(absolute.clone())
+    );
+    if let Some(home) = dirs::home_dir() {
+        assert_eq!(
+            config::source_path_from_input("~/streams.yaml").unwrap(),
+            Some(home.join("streams.yaml"))
+        );
+    }
+}
+
+#[test]
+fn source_path_from_input_treats_blank_as_none() {
+    assert_eq!(config::source_path_from_input("   ").unwrap(), None);
+}
+
+#[test]
+fn source_path_from_input_rejects_relative_paths() {
+    assert!(matches!(
+        config::source_path_from_input("streams.yaml"),
+        Err(ConfigError::InvalidSourcePath(_))
+    ));
 }

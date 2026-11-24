@@ -15,6 +15,8 @@ pub enum ConfigError {
     UnsupportedVersion { found: u32, expected: u32 },
     #[error("feedback endpoint must use https: {0}")]
     InsecureFeedbackEndpoint(String),
+    #[error("source path must be absolute or start with ~/: {0}")]
+    InvalidSourcePath(String),
     #[error("failed to read {path}: {source}")]
     Read {
         path: PathBuf,
@@ -285,6 +287,28 @@ pub fn save(config: &Config) -> Result<(), ConfigError> {
         source,
     })?;
     fs::write(&path, body).map_err(|source| ConfigError::Write { path, source })
+}
+
+pub fn source_path_from_input(input: &str) -> Result<Option<PathBuf>, ConfigError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let expanded = if trimmed == "~" {
+        dirs::home_dir()
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        dirs::home_dir().map(|home| home.join(rest))
+    } else {
+        None
+    };
+    let path = expanded.unwrap_or_else(|| PathBuf::from(trimmed));
+    if !path.is_absolute() {
+        return Err(ConfigError::InvalidSourcePath(trimmed.to_owned()));
+    }
+    Ok(Some(path))
 }
 
 pub fn is_app_data_path(path: &Path) -> bool {
