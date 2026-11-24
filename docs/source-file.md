@@ -56,6 +56,10 @@ Each stream supports:
 
 No real stream URLs are committed to this repository. Copy `examples/source.example.yaml` to a local ignored file and replace the sentinel there.
 
+## Configure the source file in the app
+
+Open the Sources section in the main window, enter an absolute path to the YAML file (or `~/path/to/streams.yaml`), and select Save. The app writes `source.path` to the versioned config file and refreshes games and candidates immediately. Clear removes the configured path and refreshes again. Relative paths are rejected because native app bundles can start from any working directory.
+
 ## Presets and discovery
 
 Built-in presets are described in the CLI `presets` command. Runtime discovery probes enabled preset landing pages and extracts candidate links from discovered HTML. Discovery results are combined with manual entries, health checked, and ranked. RedZone-labelled links are discovered only inside the Sunday channel window and are matched as a channel rather than as a game.
@@ -76,6 +80,12 @@ Candidates are ranked by:
 ## Regression coverage
 
 - `yaml_source_loads_with_sentinel_and_warnings`
+- `source_path_from_input_accepts_absolute_and_tilde_paths`
+- `source_path_from_input_treats_blank_as_none`
+- `source_path_from_input_rejects_relative_paths`
+- `source_path_save_persists_config`
+- `failed_source_path_save_leaves_config_unchanged`
+- `refresh_replaces_source_warnings_without_dropping_config_warnings`
 - `example_source_file_matches_schema`
 - `yaml_aliases_are_rejected`
 - `malformed_entries_are_skipped_with_actionable_warnings`
