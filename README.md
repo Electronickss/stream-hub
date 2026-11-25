@@ -1,6 +1,6 @@
 # stream-hub
 
-`stream-hub` is a game-first NFL streams client. It fetches the NFL schedule, discovers candidate streams from built-in presets and a local YAML source file, checks candidate health, and launches the best candidate in an allowed external player. End users choose a game, or RedZone during the Sunday channel window; stream selection stays internal.
+`stream-hub` is a game-first NFL streams client. It fetches the NFL schedule, discovers candidate streams from researched aggregators with the local YAML source file retained as a manual fallback, checks candidate health, and launches the best candidate in an allowed external player. End users choose a game, or RedZone during the Sunday channel window; stream selection stays internal.
 
 ## Layout
 
