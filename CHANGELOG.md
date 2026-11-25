@@ -3,10 +3,10 @@
 ## [0.1.3.0] - 2026-11-25
 
 ### Added
-- Aggregator-first discovery now finds live stream candidates from supported static HTML pages and ranks them by health, source rank, and page order.
-- Manual warm passes, the 10:30-13:00 CT warm window, and the 11:00 CT in-app trigger now preload candidate lists with fresh, stale, warming, missing, and failed states.
-- Manual session import now unlocks discovered streams that require a cookie, without showing or storing the cookie in the UI.
-- The app now launches the best healthy discovered candidate automatically, with up to three fallbacks and a `Choose stream` override.
+- You can now find live stream candidates from supported static HTML pages with aggregator-first discovery, ranked by health, source rank, and page order.
+- You can now preload candidate lists through manual warm passes, the 10:30-13:00 CT warm window, or the 11:00 CT in-app trigger, with fresh, stale, warming, missing, and failed states.
+- You can now import a session manually to unlock discovered streams that require a cookie, without showing or storing the cookie in the UI.
+- The app now launches the best healthy discovered candidate automatically, with up to three fallbacks and a `Choose stream` override if you want to pick yourself.
 
 ### Changed
 - Discovered streams now participate in the existing list, grid, board, detail, and multi-monitor launch flows.

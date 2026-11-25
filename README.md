@@ -69,6 +69,8 @@ The default config is written to `config.yaml` on first run. Aggregator discover
 - `docs/aggregators.md`: ranked aggregator registry, supported entries, unsupported reasons, and session handoff.
 - `docs/site-research.md`: redacted site profiles and bounded static-HTML research evidence.
 - `docs/playback.md`: player allowlist, process handling, and native multi-display placement.
+- `docs/team-assets.md`: team colors, logos, and wordmarks from the nflverse dataset.
+- `TESTING.md`: test philosophy, conventions, and verification commands.
 - `examples/source.example.yaml`: safe schema example with placeholder-only stream URLs.
 
 ## Verification
