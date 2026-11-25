@@ -58,11 +58,11 @@ No real stream URLs are committed to this repository. Copy `examples/source.exam
 
 ## Configure the source file in the app
 
-Open the Sources section in the main window, enter an absolute path to the YAML file (or `~/path/to/streams.yaml`), and select Save. The app writes `source.path` to the versioned config file and refreshes games and candidates immediately. Clear removes the configured path and refreshes again. Relative paths are rejected because native app bundles can start from any working directory.
+Open the Sources section in the main window, select Choose file, or enter an absolute path (or `~/path/to/streams.yaml`) and press Enter. The app writes `source.path` to the versioned config file and refreshes games and candidates immediately. Clear removes the configured path and refreshes again. Relative paths are rejected because native app bundles can start from any working directory.
 
-## Presets and discovery
+## Aggregators and discovery
 
-Built-in presets are described in the CLI `presets` command. Runtime discovery probes enabled preset landing pages and extracts candidate links from discovered HTML. Discovery results are combined with manual entries, health checked, and ranked. RedZone-labelled links are discovered only inside the Sunday channel window and are matched as a channel rather than as a game.
+Configured aggregators are the normal discovery path. The app loads the ranked registry from `config/v2/aggregators.yaml`, applies the researched site profiles, and extracts stream candidates from static HTML without JavaScript or browser automation. Researched unsupported entries are disabled with a reason; the built-in NFLBite profile is enabled for v0.1.3. Manual YAML remains a deprecated compatibility fallback. See `docs/aggregators.md` and `docs/site-research.md`.
 
 Preset test reports are stored in the OS data directory and can be forwarded to an operator HTTPS endpoint configured under `feedback.endpoint`. If no endpoint is configured, reports are printed for manual forwarding. A forwarding failure is reported on stderr and does not discard the locally persisted report.
 
@@ -71,9 +71,12 @@ Preset test reports are stored in the OS data directory and can be forwarded to 
 Candidates are ranked by:
 
 1. Health.
-2. Human pass reports.
-3. Priority.
-4. Origin and file order for deterministic tie-breaking.
+2. Aggregator rank.
+3. DOM order.
+4. Canonical URL.
+5. Legacy YAML last.
+
+Human pass reports affect eligibility only; they no longer promote a candidate above a healthier or higher-ranked candidate.
 
 `candidates` shows the ranked list for a game. `play` uses the top candidate unless `--candidate` selects one explicitly.
 

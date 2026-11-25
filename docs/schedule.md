@@ -25,11 +25,11 @@ schedule:
 
 ## Views and lookahead
 
-The shell keeps all display controls in one collapsible Settings section: source file, lookahead days, default view mode, and the team-assets toggle. The default view is saved to `view.mode`:
+The shell keeps display and game-day controls in one collapsible Settings section: source file, aggregators, warm status, manual session handoff, lookahead days, default view mode, and the team-assets toggle. The default view is saved to `view.mode`:
 
 ```yaml
 view:
-  mode: list # list, detail, or grid
+  mode: list # list, detail, grid, or board
 ```
 
 Changing the view keeps the loaded schedule and selected game. Collapsing Settings never hides the game area. Lookahead changes are saved immediately and take effect on the next refresh cycle; the Settings action that changes the window refreshes the schedule and any enabled team assets in the same step.
@@ -37,6 +37,7 @@ Changing the view keeps the loaded schedule and selected game. Collapsing Settin
 - **List** shows each game with teams and local kickoff time, plus Inspect and Watch actions.
 - **Detail** shows full game metadata and ordered stream candidates with their reasons. It states explicitly when no candidates exist for a game.
 - **Grid** groups games by local date into responsive cards that wrap in narrow windows.
+- **Board** shows league-agnostic game and RedZone tiles with warm state and candidate counts. Board launches reuse the same external player, grid view, per-stream pop-out, display assignment, bounds enforcement, layout persistence, and display topology handling as list and grid launches.
 
 ## Local CSV input
 

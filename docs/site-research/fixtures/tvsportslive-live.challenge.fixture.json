@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "kind": "capture_fixture",
+  "site_id": "tvsportslive-live",
+  "target_id": "tvsportslive-live",
+  "url": "https://tvsportslive.fr/",
+  "capture": {
+    "method": "curl_static_html",
+    "http_status": 403,
+    "content_type": "text/html",
+    "title": "Just a moment...",
+    "redirects": 0
+  },
+  "observed": {
+    "static_content": false,
+    "challenge": true,
+    "challenge_markers": [
+      "Just a moment...",
+      "cf-mitigated: challenge",
+      "__cf_chl*",
+      "cdn-cgi/challenge",
+      "challenges.cloudflare.com"
+    ],
+    "body": "<redacted>"
+  },
+  "redaction": {
+    "playable_stream_urls": "<redacted>",
+    "cookie_values": "<redacted>",
+    "tokens": "<redacted>",
+    "session_headers": "<redacted>"
+  }
+}

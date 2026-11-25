@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "kind": "site_profile",
+  "site_id": "nflbite",
+  "captured_at": "2026-11-24",
+  "research": {
+    "method": "curl_static_html",
+    "limits": {
+      "timeout_seconds": 15,
+      "max_response_bytes": 16777216,
+      "max_redirects": 3
+    },
+    "scope": "user_approved_single_host",
+    "javascript": false,
+    "browser_automation": false,
+    "web_search": false,
+    "challenge_solving": false
+  },
+  "verdict": {
+    "status": "supported",
+    "confidence": "high",
+    "reason": "Static discovery and first-party stage-two page candidates observed without JS, automation, or challenge.",
+    "enabled_targets": [
+      "nflbite-home",
+      "nflbite-redzone"
+    ]
+  },
+  "canonical_url_shapes": [
+    "https://www.nflbite.is/",
+    "https://www.nflbite.is/<first-party-path>"
+  ],
+  "landing_pages": [
+    {
+      "target_id": "nflbite-home",
+      "url": "https://www.nflbite.is",
+      "kind": "games",
+      "http_status": 200,
+      "content_type": "text/html",
+      "body_bytes_approx": 62827,
+      "title": "Reddit NFL Streams Free | NFLBITE"
+    },
+    {
+      "target_id": "nflbite-redzone",
+      "url": "https://www.nflbite.is/nfl-redzone-live-stream/",
+      "kind": "redzone",
+      "http_status": 200,
+      "content_type": "text/html",
+      "body_bytes_approx": 14361,
+      "title": "NFL RedZone Live Streams - NFLbite"
+    }
+  ],
+  "landing_path_patterns": [
+    "/nflstreams/",
+    "/live-scores/",
+    "/teams/",
+    "/nflnews/",
+    "/news/<slug>/<id>",
+    "/date/yesterday",
+    "/date/tomorrow"
+  ],
+  "matchup_path_patterns": [
+    "/teams/<Team-Slug>-live-stream/",
+    "/<team-a>-vs-<team-b>-live-stream/"
+  ],
+  "redzone_path_patterns": [
+    "/nfl-redzone-live-stream/"
+  ],
+  "stream_path_patterns": [],
+  "dom_selectors": {
+    "matchup_link": [
+      "a[href*=\"/teams/\"][href$=\"-live-stream/\"]",
+      "a[href*=\"-vs-\"]"
+    ],
+    "matchup_card": "div.hover-box.pointer",
+    "status_pill": "p.bg-light-gray.rounded-pill",
+    "team_logo": "img.team-logo-img",
+    "matchup_heading": "h3",
+    "redzone_time": "#Date-time",
+    "redzone_heading": "h4"
+  },
+  "link_label_vocabulary": [
+    "live stream",
+    "vs",
+    "redzone",
+    "scores",
+    "news"
+  ],
+  "redirect_behavior": {
+    "home_redirects": 0,
+    "redzone_redirects": 0,
+    "first_party_event_pages": true
+  },
+  "challenge_markers": [],
+  "accepted_media_mime": [],
+  "media_types_observed": [],
+  "candidate_kinds": [
+    "page"
+  ],
+  "required_header_behavior": {
+    "request_headers": "default_only",
+    "referrer": "not_required",
+    "origin": "not_required",
+    "user_agent": "not_required",
+    "cookie": "none_unless_user_imports_scoped_session",
+    "session_capture": "<redacted>"
+  },
+  "fixture_cases": [
+    "nflbite-home.landing.fixture.json",
+    "nflbite-event.fixture.json",
+    "nflbite-redzone.landing.fixture.json"
+  ]
+}

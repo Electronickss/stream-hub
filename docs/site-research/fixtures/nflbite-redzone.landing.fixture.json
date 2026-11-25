@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "kind": "capture_fixture",
+  "site_id": "nflbite",
+  "target_id": "nflbite-redzone",
+  "url": "https://www.nflbite.is/nfl-redzone-live-stream/",
+  "capture": {
+    "method": "curl_static_html",
+    "http_status": 200,
+    "content_type": "text/html",
+    "body_bytes_approx": 14361,
+    "title": "NFL RedZone Live Streams - NFLbite",
+    "redirects": 0
+  },
+  "observed": {
+    "prose_blocks": true,
+    "selectors": [
+      "#Date-time",
+      "h4",
+      "p.bg-light-gray.rounded-pill"
+    ],
+    "event_links": [],
+    "stage_two_media": [],
+    "canonical_host": "nflbite.to",
+    "canonical_role": "mirror_or_stale_config",
+    "request_host": "www.nflbite.is",
+    "challenge": false,
+    "special_headers": false,
+    "cookies": false
+  },
+  "verdict": {
+    "status": "supported",
+    "scope": "redzone_page_discovery_only",
+    "confidence": "high"
+  },
+  "redaction": {
+    "playable_stream_urls": "<redacted>",
+    "cookie_values": "<redacted>",
+    "tokens": "<redacted>",
+    "session_headers": "<redacted>"
+  }
+}

@@ -2,21 +2,26 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
-use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use raw_window_handle::{
     AppKitDisplayHandle, RawDisplayHandle, WaylandDisplayHandle, WindowsDisplayHandle,
     XlibDisplayHandle,
 };
+use stream_hub_core::aggregator::AggregatorRegistry;
 use stream_hub_core::config;
 use stream_hub_core::layout::{Display, Rect, WindowBackendKind};
+use stream_hub_core::resolver::{self, CandidateKind, DiscoveredCandidate, EventKind};
 use stream_hub_core::schedule::{CacheState, Game};
+use stream_hub_core::site_profile;
 use stream_hub_core::source::{
     Candidate, CandidateHealth, CandidateOrigin, ChannelKind, REDZONE_GAME_ID,
 };
 use stream_hub_core::team_assets::{TeamAsset, TeamAssets};
+use stream_hub_core::warm_cache::{self, WarmState};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -48,8 +53,171 @@ mod shell_app {
         use super::*;
         use std::cell::RefCell;
         use std::rc::Rc;
+        use std::sync::Mutex;
 
         use eframe::App as _;
+
+        #[derive(Clone, Default)]
+        pub struct TestLauncher {
+            attempts: Arc<Mutex<Vec<LaunchRequest>>>,
+            stop_calls: Arc<Mutex<Vec<String>>>,
+            failures: Arc<Mutex<BTreeMap<String, String>>>,
+        }
+
+        impl TestLauncher {
+            pub fn fail_player(&self, player: &str, error: &str) {
+                self.failures
+                    .lock()
+                    .unwrap()
+                    .insert(player.to_owned(), error.to_owned());
+            }
+
+            pub fn attempts(&self) -> Vec<LaunchRequest> {
+                self.attempts.lock().unwrap().clone()
+            }
+
+            pub fn stop_calls(&self) -> Vec<String> {
+                self.stop_calls.lock().unwrap().clone()
+            }
+        }
+
+        impl PlayerLauncher for TestLauncher {
+            fn launch(&self, request: LaunchRequest) -> Result<LaunchedPlayer, String> {
+                let player = request.player.clone().unwrap_or_else(|| "stub".to_owned());
+                self.attempts.lock().unwrap().push(request.clone());
+                if let Some(error) = self.failures.lock().unwrap().get(&player) {
+                    return Err(error.clone());
+                }
+                Ok(LaunchedPlayer {
+                    stream_id: request.stream_id.clone(),
+                    player,
+                    endpoint: "test-endpoint".into(),
+                    argv: Vec::new(),
+                })
+            }
+
+            fn stop(&self, stream_id: &str) -> Result<(), String> {
+                self.stop_calls.lock().unwrap().push(stream_id.to_owned());
+                Ok(())
+            }
+        }
+
+        #[derive(Clone, Default)]
+        pub struct TestChooser {
+            choice: Arc<Mutex<Option<PathBuf>>>,
+        }
+
+        impl TestChooser {
+            pub fn set_choice(&self, path: Option<PathBuf>) {
+                *self.choice.lock().unwrap() = path;
+            }
+        }
+
+        impl SourceFileChooser for TestChooser {
+            fn choose(&self) -> Option<PathBuf> {
+                self.choice.lock().unwrap().clone()
+            }
+        }
+
+        #[derive(Clone, Default)]
+        pub struct TestUrlOpener {
+            urls: Arc<Mutex<Vec<String>>>,
+            error: Arc<Mutex<Option<String>>>,
+        }
+
+        impl TestUrlOpener {
+            pub fn set_error(&self, error: Option<String>) {
+                *self.error.lock().unwrap() = error;
+            }
+
+            pub fn urls(&self) -> Vec<String> {
+                self.urls.lock().unwrap().clone()
+            }
+        }
+
+        impl UrlOpener for TestUrlOpener {
+            fn open(&self, url: &str) -> Result<(), String> {
+                if let Some(error) = self.error.lock().unwrap().clone() {
+                    return Err(error);
+                }
+                self.urls.lock().unwrap().push(url.to_owned());
+                Ok(())
+            }
+        }
+
+        #[derive(Clone)]
+        pub struct TestClock {
+            now: Arc<Mutex<DateTime<Utc>>>,
+        }
+
+        impl Default for TestClock {
+            fn default() -> Self {
+                Self {
+                    now: Arc::new(Mutex::new(Utc::now())),
+                }
+            }
+        }
+
+        impl TestClock {
+            pub fn set(&self, now: DateTime<Utc>) {
+                *self.now.lock().unwrap() = now;
+            }
+        }
+
+        impl Clock for TestClock {
+            fn now(&self) -> DateTime<Utc> {
+                *self.now.lock().unwrap()
+            }
+        }
+
+        #[derive(Clone, Default)]
+        pub struct TestWarmRunner {
+            requests: Arc<Mutex<Vec<WarmRequest>>>,
+            outcome: Arc<Mutex<Option<WarmOutcome>>>,
+            error: Arc<Mutex<Option<String>>>,
+        }
+
+        impl TestWarmRunner {
+            pub fn set_outcome(&self, outcome: Option<WarmOutcome>) {
+                *self.outcome.lock().unwrap() = outcome;
+            }
+
+            pub fn set_error(&self, error: Option<String>) {
+                *self.error.lock().unwrap() = error;
+            }
+
+            pub fn requests(&self) -> Vec<WarmRequest> {
+                self.requests.lock().unwrap().clone()
+            }
+        }
+
+        impl WarmDiscoveryRunner for TestWarmRunner {
+            fn run(&self, request: &WarmRequest) -> Result<WarmOutcome, String> {
+                self.requests.lock().unwrap().push(request.clone());
+                if let Some(error) = self.error.lock().unwrap().clone() {
+                    return Err(error);
+                }
+                Ok(self
+                    .outcome
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| WarmOutcome {
+                        discovered: Vec::new(),
+                        warnings: Vec::new(),
+                        pages_fetched: 0,
+                    }))
+            }
+        }
+
+        #[derive(Clone, Default)]
+        pub struct TestServices {
+            pub launcher: TestLauncher,
+            pub chooser: TestChooser,
+            pub url_opener: TestUrlOpener,
+            pub warm_runner: TestWarmRunner,
+            pub clock: TestClock,
+        }
 
         pub struct Fixture {
             pub games: Vec<schedule::Game>,
@@ -59,6 +227,13 @@ mod shell_app {
             pub warnings: Vec<String>,
             pub active_streams: Vec<(String, String)>,
             pub assets: TeamAssets,
+            pub services: TestServices,
+            pub warm_records: Vec<WarmRecord>,
+            pub redzone_available: bool,
+            pub selected_aggregator_id: String,
+            pub session_store: Option<Arc<SessionStore>>,
+            pub registry: Option<AggregatorRegistry>,
+            pub displays: Option<Vec<Display>>,
         }
 
         impl Fixture {
@@ -71,22 +246,56 @@ mod shell_app {
                     warnings: Vec::new(),
                     active_streams: Vec::new(),
                     assets: empty_assets(),
+                    services: TestServices::default(),
+                    warm_records: Vec::new(),
+                    redzone_available: false,
+                    selected_aggregator_id: "nflbite-home".into(),
+                    session_store: None,
+                    registry: None,
+                    displays: None,
                 }
+            }
+
+            pub fn with_clock(self, now: DateTime<Utc>) -> Self {
+                self.services.clock.set(now);
+                self
+            }
+
+            pub fn with_warm_outcome(self, outcome: WarmOutcome) -> Self {
+                self.services.warm_runner.set_outcome(Some(outcome));
+                self
+            }
+
+            pub fn with_launch_failure(self, player: &str, error: &str) -> Self {
+                self.services.launcher.fail_player(player, error);
+                self
+            }
+
+            pub fn with_chosen_source(self, path: Option<PathBuf>) -> Self {
+                self.services.chooser.set_choice(path);
+                self
             }
         }
 
-        fn app(fixture: Fixture) -> App {
+        fn app(fixture: Fixture, services: &TestServices) -> App {
             let config = config::Config::default();
-            let players = playback::PlayerManager::new(config.player.clone());
-            let displays = vec![Display {
-                id: "test-display".into(),
-                name: "Test display".into(),
-                x: 0,
-                y: 0,
-                width: 1280,
-                height: 800,
-                primary: true,
-            }];
+            let displays = fixture.displays.clone().unwrap_or_else(|| {
+                vec![Display {
+                    id: "test-display".into(),
+                    name: "Test display".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 800,
+                    primary: true,
+                }]
+            });
+            let selected_display = displays
+                .iter()
+                .find(|display| display.primary)
+                .or_else(|| displays.first())
+                .map(|display| display.id.clone())
+                .unwrap_or_default();
             let mut active = BTreeMap::new();
             for (stream_id, game_id) in fixture.active_streams {
                 let launched = playback::LaunchedPlayer {
@@ -105,21 +314,37 @@ mod shell_app {
                     },
                 );
             }
+            let clock: Arc<dyn Clock> = Arc::new(services.clock.clone());
+            let session_store = fixture.session_store.clone().unwrap_or_else(|| {
+                Arc::new(SessionStore::memory(tempfile::tempdir().unwrap().keep()))
+            });
+            let registry = fixture
+                .registry
+                .clone()
+                .unwrap_or_else(AggregatorRegistry::seed);
+            let profiles = site_profile::built_in_profiles();
+            let config_fingerprint = registry.fingerprint();
+            let profile_fingerprint = site_profile::profiles_fingerprint(&profiles);
+            let now = services.clock.now();
+            let launcher: Arc<dyn PlayerLauncher> = Arc::new(services.launcher.clone());
+            let source_chooser: Arc<dyn SourceFileChooser> = Arc::new(services.chooser.clone());
+            let url_opener: Arc<dyn UrlOpener> = Arc::new(services.url_opener.clone());
+            let warm_runner: Arc<dyn WarmDiscoveryRunner> = Arc::new(services.warm_runner.clone());
             App {
                 runtime: tokio::runtime::Runtime::new().unwrap(),
                 config,
                 games: fixture.games,
                 candidates: fixture.candidates,
-                redzone_available: false,
+                redzone_available: fixture.redzone_available,
                 warnings: fixture.warnings,
                 status: "ready for ui test".into(),
                 displays,
                 displays_initialized: true,
-                selected_display: "test-display".into(),
+                selected_display,
                 layout_mode: LayoutMode::PopOut,
                 native_display: NativeDisplay::Unknown,
                 layout_state: layout::LayoutState::default(),
-                players,
+                launcher,
                 active,
                 source_path_input: String::new(),
                 lookahead_input: "7".into(),
@@ -131,12 +356,33 @@ mod shell_app {
                 last_display_check: Instant::now(),
                 refresh_task: None,
                 refresh_notice: None,
+                clock,
+                source_chooser,
+                url_opener,
+                warm_runner,
+                session_store,
+                registry,
+                profiles,
+                config_fingerprint,
+                profile_fingerprint,
+                warm_records: fixture.warm_records,
+                warm_task: None,
+                warm_notice: None,
+                pending_click: None,
+                last_warm_check: now,
+                selected_aggregator_id: fixture.selected_aggregator_id,
+                session_cookie_input: String::new(),
+                session_input_visible: false,
+                session_status: "no session stored".into(),
+                choose_stream_mode: false,
+                chosen_stream_id: None,
             }
         }
 
         #[derive(Clone)]
         pub struct AppHandle {
             app: Rc<RefCell<App>>,
+            services: TestServices,
         }
 
         impl AppHandle {
@@ -169,11 +415,92 @@ mod shell_app {
                 let app = self.app.borrow();
                 app.refresh_task.is_some() || app.status.contains("Refreshing")
             }
+
+            pub fn set_now(&self, now: DateTime<Utc>) {
+                self.services.clock.set(now);
+            }
+
+            pub fn source_path(&self) -> Option<PathBuf> {
+                self.app.borrow().config.source.path.clone()
+            }
+
+            pub fn launcher_attempts(&self) -> Vec<LaunchRequest> {
+                self.services.launcher.attempts()
+            }
+
+            pub fn stop_calls(&self) -> Vec<String> {
+                self.services.launcher.stop_calls()
+            }
+
+            pub fn opened_urls(&self) -> Vec<String> {
+                self.services.url_opener.urls()
+            }
+
+            pub fn warm_requests(&self) -> Vec<WarmRequest> {
+                self.services.warm_runner.requests()
+            }
+
+            pub fn warm_state(&self, event_key: &str) -> WarmState {
+                let app = self.app.borrow();
+                warm_state_for(&app.warm_records, event_key, app.clock.now())
+            }
+
+            pub fn pending_click(&self) -> bool {
+                self.app.borrow().pending_click.is_some()
+            }
+
+            pub fn warnings(&self) -> Vec<String> {
+                self.app.borrow().warnings.clone()
+            }
+
+            pub fn candidate_ids(&self) -> Vec<String> {
+                self.app
+                    .borrow()
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.id.clone())
+                    .collect()
+            }
+
+            pub fn candidate_health(&self, candidate_id: &str) -> Option<CandidateHealth> {
+                self.app
+                    .borrow()
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.id == candidate_id)
+                    .map(|candidate| candidate.health)
+            }
+
+            pub fn active_stream_ids(&self) -> Vec<String> {
+                self.app.borrow().active.keys().cloned().collect()
+            }
+
+            pub fn layout_records(&self) -> Vec<layout::LayoutRecord> {
+                self.app.borrow().layout_state.records.clone()
+            }
+
+            pub fn assign_display(&self, stream_id: &str, display_id: &str) {
+                self.app.borrow_mut().assign_display(stream_id, display_id);
+            }
+
+            pub fn session_status(&self) -> String {
+                self.app.borrow().session_status.clone()
+            }
+
+            pub fn session_cookie_input(&self) -> String {
+                self.app.borrow().session_cookie_input.clone()
+            }
+
+            pub fn warm_record_count(&self) -> usize {
+                self.app.borrow().warm_records.len()
+            }
         }
 
         pub fn app_handle(fixture: Fixture) -> AppHandle {
+            let services = fixture.services.clone();
             AppHandle {
-                app: Rc::new(RefCell::new(app(fixture))),
+                app: Rc::new(RefCell::new(app(fixture, &services))),
+                services,
             }
         }
 
@@ -227,7 +554,9 @@ fn harness_for_app(
 
 #[test]
 fn smoke_test_creates_os_state_without_network() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
     let result = stream_hub_shell::run_with_args(&["stream-hub".into(), "--smoke-test".into()]);
@@ -238,7 +567,9 @@ fn smoke_test_creates_os_state_without_network() {
 
 #[test]
 fn source_path_save_persists_config() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
     config::write_default_config().unwrap();
@@ -262,7 +593,9 @@ fn source_path_save_persists_config() {
 fn failed_source_path_save_leaves_config_unchanged() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
     config::write_default_config().unwrap();
@@ -450,7 +783,7 @@ fn test_candidate(game_id: &str, order: usize, reason: &str) -> Candidate {
         game_id: game_id.into(),
         channel: None,
         fallback_key: None,
-        url: "REPLACE_WITH_STREAM_URL".into(),
+        url: "https://example.invalid/stream".into(),
         label: format!("Feed {order}"),
         source_id: "test-source".into(),
         order,
@@ -508,9 +841,133 @@ fn test_assets_with_logo(path: std::path::PathBuf) -> TeamAssets {
     }
 }
 
+fn named_assets(teams: &[(&str, &str)]) -> TeamAssets {
+    let teams = teams
+        .iter()
+        .map(|(abbreviation, team_name)| {
+            (
+                (*abbreviation).to_owned(),
+                TeamAsset {
+                    abbreviation: (*abbreviation).to_owned(),
+                    team_name: (*team_name).to_owned(),
+                    primary_color: None,
+                    secondary_color: None,
+                    logo: None,
+                    wordmark: None,
+                },
+            )
+        })
+        .collect();
+    TeamAssets {
+        teams,
+        fetched_at: Utc::now(),
+        cache_state: CacheState::Fresh,
+        served_from_cache: false,
+        warnings: Vec::new(),
+    }
+}
+
+fn sunday_game(id: &str, home: &str, away: &str) -> Game {
+    Game {
+        league: "nfl".into(),
+        season: 2026,
+        game_type: "REG".into(),
+        week: 9,
+        gameday: NaiveDate::from_ymd_opt(2026, 10, 25).unwrap(),
+        kickoff_utc: Utc.with_ymd_and_hms(2026, 10, 25, 17, 0, 0).unwrap(),
+        home_team: home.into(),
+        away_team: away.into(),
+        game_id: id.into(),
+    }
+}
+
+fn discovered_candidate(game: &Game, order: usize, url: &str) -> DiscoveredCandidate {
+    DiscoveredCandidate {
+        id: format!("discovered-{order}"),
+        event_key: resolver::event_key_for_game(game),
+        event_kind: EventKind::Game,
+        aggregator_id: "nflbite-home".into(),
+        aggregator_rank: 0,
+        url: url.into(),
+        label: format!("Discovered feed {order}"),
+        kind: CandidateKind::Direct,
+        order,
+        health: CandidateHealth::Ok,
+        human_pass: false,
+        headers: Vec::new(),
+        reason: "discovered feed".into(),
+        discovered_at: Some(Utc.with_ymd_and_hms(2026, 10, 25, 15, 0, 0).unwrap()),
+    }
+}
+
+fn warm_outcome(discovered: Vec<DiscoveredCandidate>) -> shell_app::WarmOutcome {
+    shell_app::WarmOutcome {
+        discovered,
+        warnings: Vec::new(),
+        pages_fetched: 1,
+    }
+}
+
+fn fixture_warm_record(
+    event_key: &str,
+    now: DateTime<Utc>,
+    state: WarmState,
+) -> warm_cache::WarmRecord {
+    let registry = AggregatorRegistry::seed();
+    let profiles = site_profile::built_in_profiles();
+    let mut record = warm_cache::record_from_candidates(
+        event_key.into(),
+        EventKind::Game,
+        Vec::new(),
+        1,
+        None,
+        now,
+        &registry.fingerprint(),
+        &site_profile::profiles_fingerprint(&profiles),
+    );
+    record.warm_state = state;
+    record
+}
+
+fn test_display(id: &str, name: &str, primary: bool) -> Display {
+    Display {
+        id: id.into(),
+        name: name.into(),
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 800,
+        primary,
+    }
+}
+
+fn fill_text(harness: &mut Harness<'_>, label: &str, text: &str) {
+    harness.get_by_label(label).click();
+    harness.get_by_label(label).type_text(text);
+}
+
+fn set_source_text(harness: &mut Harness<'_>, label: &str, text: &str) {
+    fill_text(harness, label, text);
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+}
+
+fn open_settings(harness: &mut Harness<'_>) {
+    harness.get_by_label("Settings").click();
+    harness.run();
+}
+
+fn open_session_panel(harness: &mut Harness<'_>) {
+    open_settings(harness);
+    harness.get_by_label("Session handoff").click();
+    harness.run();
+}
+
 #[test]
 fn view_mode_switch_keeps_loaded_games() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
     config::write_default_config().unwrap();
@@ -527,7 +984,9 @@ fn view_mode_switch_keeps_loaded_games() {
 
 #[test]
 fn view_mode_survives_restart() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
     config::write_default_config().unwrap();
@@ -540,7 +999,9 @@ fn view_mode_survives_restart() {
 
 #[test]
 fn corrupt_view_mode_falls_back_to_list() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
     fs::create_dir_all(temp.path().join("stream-hub")).unwrap();
@@ -562,17 +1023,21 @@ fn corrupt_view_mode_falls_back_to_list() {
 #[test]
 fn settings_section_exposes_all_options() {
     let labels = stream_hub_shell::settings_option_labels();
-    assert_eq!(labels.len(), 5);
+    assert_eq!(labels.len(), 7);
     assert!(labels.contains(&"Settings"));
     assert!(labels.contains(&"Source file"));
     assert!(labels.contains(&"Lookahead days"));
     assert!(labels.contains(&"Default view mode"));
     assert!(labels.contains(&"Team assets"));
+    assert!(labels.contains(&"Warm now"));
+    assert!(labels.contains(&"Session handoff"));
 }
 
 #[test]
 fn source_path_save_clear_still_refreshes() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
     config::write_default_config().unwrap();
@@ -753,7 +1218,9 @@ fn grid_card_launches_best_candidate() {
 
 #[test]
 fn change_window_saves_and_refreshes() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
     config::write_default_config().unwrap();
@@ -770,7 +1237,9 @@ fn change_window_saves_and_refreshes() {
 
 #[test]
 fn lookahead_control_rejects_out_of_range() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
     config::write_default_config().unwrap();
@@ -818,11 +1287,14 @@ fn all_controls_reachable_by_keyboard() {
         "List",
         "Detail",
         "Grid",
+        "Board",
         "Team assets",
-        "Save",
+        "Choose file",
         "Clear",
         "Apply lookahead",
         "Refresh assets",
+        "Warm now",
+        "Session handoff",
         "Refresh schedule and sources",
         "Inspect",
         "Watch",
@@ -1343,4 +1815,701 @@ fn unknown_abbreviation_chip_renders_neutral_text_label() {
             .iter()
             .all(|section| section.format.color == egui::Color32::PLACEHOLDER)
     );
+}
+
+#[test]
+fn source_chooser_persists_selected_path() {
+    let _data = TestDataDir::new();
+    let source_dir = tempfile::tempdir().unwrap();
+    let source_file = source_dir.path().join("streams.yaml");
+    fs::write(&source_file, "version: 1\nstreams: []\n").unwrap();
+    let fixture = shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List)
+        .with_chosen_source(Some(source_file.clone()));
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_settings(&mut harness);
+    harness.get_by_label("Choose file").click();
+    harness.run();
+
+    assert_eq!(app.source_path(), Some(source_file));
+}
+
+#[test]
+fn source_chooser_cancel_leaves_path_empty() {
+    let _data = TestDataDir::new();
+    let fixture = shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List)
+        .with_chosen_source(None);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_settings(&mut harness);
+    harness.get_by_label("Choose file").click();
+    harness.run();
+
+    assert_eq!(app.source_path(), None);
+    assert!(app.status().contains("No source file was chosen"));
+}
+
+#[test]
+fn typed_source_path_commits_on_enter() {
+    let _data = TestDataDir::new();
+    let source_dir = tempfile::tempdir().unwrap();
+    let source_file = source_dir.path().join("streams.yml");
+    fs::write(&source_file, "version: 1\nstreams: []\n").unwrap();
+    let fixture = shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_settings(&mut harness);
+    set_source_text(&mut harness, "Source file:", source_file.to_str().unwrap());
+
+    assert_eq!(app.source_path(), Some(source_file));
+}
+
+#[test]
+fn source_helper_text_mentions_enter() {
+    let fixture = shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List);
+    let (mut harness, _app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_settings(&mut harness);
+
+    assert!(
+        harness
+            .query_by_label_contains("press Enter to commit")
+            .is_some()
+    );
+}
+
+#[test]
+fn all_nfl_nickname_aliases_resolve() {
+    let aliases = [
+        ("ARI", "Cardinals"),
+        ("ATL", "Falcons"),
+        ("BAL", "Ravens"),
+        ("BUF", "Bills"),
+        ("CAR", "Panthers"),
+        ("CHI", "Bears"),
+        ("CIN", "Bengals"),
+        ("CLE", "Browns"),
+        ("DAL", "Cowboys"),
+        ("DEN", "Broncos"),
+        ("DET", "Lions"),
+        ("GB", "Packers"),
+        ("HOU", "Texans"),
+        ("IND", "Colts"),
+        ("JAX", "Jaguars"),
+        ("KC", "Chiefs"),
+        ("LV", "Raiders"),
+        ("LAC", "Chargers"),
+        ("LAR", "Rams"),
+        ("MIA", "Dolphins"),
+        ("MIN", "Vikings"),
+        ("NE", "Patriots"),
+        ("NO", "Saints"),
+        ("NYG", "Giants"),
+        ("NYJ", "Jets"),
+        ("PHI", "Eagles"),
+        ("PIT", "Steelers"),
+        ("SF", "49ers"),
+        ("SEA", "Seahawks"),
+        ("TB", "Buccaneers"),
+        ("TEN", "Titans"),
+        ("WAS", "Commanders"),
+    ];
+    assert_eq!(aliases.len(), 32);
+    for (abbreviation, nickname) in aliases {
+        assert_eq!(
+            stream_hub_shell::team_nickname(abbreviation),
+            Some(nickname),
+            "missing alias for {abbreviation}"
+        );
+    }
+    assert_eq!(stream_hub_shell::team_nickname("XYZ"), None);
+    assert_eq!(
+        stream_hub_shell::team_identity_text("XYZ", &stream_hub_shell::empty_assets()),
+        "XYZ"
+    );
+}
+
+#[test]
+fn alias_is_appended_when_team_name_has_no_nickname() {
+    let assets = named_assets(&[("KC", "Kansas City")]);
+    let aliased = stream_hub_shell::assets_with_aliases(&assets);
+
+    assert_eq!(aliased.get("KC").unwrap().team_name, "Kansas City Chiefs");
+    assert_eq!(assets.get("KC").unwrap().team_name, "Kansas City");
+}
+
+#[test]
+fn matchup_identity_uses_full_team_names() {
+    let assets = named_assets(&[("KC", "Kansas City Chiefs"), ("BAL", "Baltimore Ravens")]);
+    assert_eq!(
+        stream_hub_shell::matchup_identity_text("KC", "BAL", &assets),
+        "Kansas City Chiefs at Baltimore Ravens"
+    );
+}
+
+#[test]
+fn auto_warm_boundaries_use_central_time() {
+    let cdt_before = Utc.with_ymd_and_hms(2026, 10, 25, 15, 45, 0).unwrap();
+    let cdt_after = Utc.with_ymd_and_hms(2026, 10, 25, 16, 5, 0).unwrap();
+    let cst_before = Utc.with_ymd_and_hms(2026, 11, 8, 16, 45, 0).unwrap();
+    let cst_after = Utc.with_ymd_and_hms(2026, 11, 8, 17, 5, 0).unwrap();
+    let weekday = Utc.with_ymd_and_hms(2026, 11, 24, 16, 45, 0).unwrap();
+
+    assert!(stream_hub_shell::auto_warm_required(cdt_before, cdt_after));
+    assert!(stream_hub_shell::auto_warm_required(cst_before, cst_after));
+    assert!(!stream_hub_shell::auto_warm_required(
+        weekday,
+        weekday + ChronoDuration::hours(1)
+    ));
+}
+
+#[test]
+fn crossing_eleven_starts_bounded_warm() {
+    let before = Utc.with_ymd_and_hms(2026, 10, 25, 15, 25, 0).unwrap();
+    let after = Utc.with_ymd_and_hms(2026, 10, 25, 16, 5, 0).unwrap();
+    let fixture = shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List)
+        .with_clock(before);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+    assert!(app.warm_requests().is_empty());
+
+    app.set_now(after);
+    harness.run();
+    harness.run();
+
+    assert!(!app.warm_requests().is_empty());
+    assert!(app.status().contains("Automatic warm window"));
+}
+
+#[test]
+fn manual_warm_button_starts_pass() {
+    let now = Utc.with_ymd_and_hms(2026, 11, 24, 16, 0, 0).unwrap();
+    let fixture =
+        shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List).with_clock(now);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_settings(&mut harness);
+    harness.get_by_label("Warm now").click();
+    harness.run();
+
+    assert_eq!(app.warm_requests().len(), 1);
+    assert!(app.status().contains("Manual warm requested"));
+}
+
+#[test]
+fn outside_warm_window_does_not_auto_warm() {
+    let now = Utc.with_ymd_and_hms(2026, 11, 24, 16, 0, 0).unwrap();
+    let fixture =
+        shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List).with_clock(now);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+    harness.run();
+
+    assert!(app.warm_requests().is_empty());
+}
+
+#[test]
+fn failed_launch_marks_candidate_and_uses_fallback() {
+    let _data = TestDataDir::new();
+    let game = sunday_game("fallback-game", "BAL", "KC");
+    let first = probe_candidate(&game.game_id, 0, "primary feed");
+    let second = probe_candidate(&game.game_id, 1, "backup feed");
+    let first_player = first.player.clone().unwrap();
+    let second_player = second.player.clone().unwrap();
+    let mut fixture = shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List);
+    fixture.candidates = vec![first, second];
+    let fixture = fixture.with_launch_failure(&first_player, "player refused");
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+
+    harness.get_by_label("Watch").click();
+    harness.run();
+
+    let attempts = app.launcher_attempts();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].player.as_deref(), Some(first_player.as_str()));
+    assert_eq!(attempts[1].player.as_deref(), Some(second_player.as_str()));
+    assert_eq!(
+        app.candidate_health("candidate-0"),
+        Some(CandidateHealth::Failed)
+    );
+    assert!(app.status().contains(&second_player));
+}
+
+#[test]
+fn three_failed_launches_report_diagnostics() {
+    let _data = TestDataDir::new();
+    let game = sunday_game("three-fail-game", "BAL", "KC");
+    let candidates: Vec<Candidate> = (0..3)
+        .map(|order| probe_candidate(&game.game_id, order, "probe feed"))
+        .collect();
+    let mut fixture = shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List);
+    for candidate in &candidates {
+        fixture =
+            fixture.with_launch_failure(candidate.player.as_deref().unwrap(), "probe refused");
+    }
+    fixture.candidates = candidates;
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+
+    harness.get_by_label("Watch").click();
+    harness.run();
+
+    assert_eq!(app.launcher_attempts().len(), 3);
+    assert!(app.status().contains("Three launch attempts failed"));
+    assert!(
+        app.warnings()
+            .iter()
+            .any(|w| w.contains("launch fallback failed"))
+    );
+}
+
+#[test]
+fn choose_stream_radio_launches_selected_candidate() {
+    let game = sunday_game("choose-stream-game", "BAL", "KC");
+    let candidates = vec![
+        probe_candidate(&game.game_id, 0, "primary feed"),
+        probe_candidate(&game.game_id, 1, "backup feed"),
+    ];
+    let selected_player = candidates[1].player.clone().unwrap();
+    let mut fixture =
+        shell_app::test_support::Fixture::new(vec![game.clone()], config::ViewMode::Detail);
+    fixture.candidates = candidates;
+    fixture.selected_game_id = game.game_id;
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1400.0));
+    harness.run();
+
+    harness.get_by_label("Choose stream").click();
+    harness.run();
+    harness.get_by_label("Choose Feed 1").click();
+    harness.run();
+    harness.get_by_label("Launch chosen").click();
+    harness.run();
+
+    let attempts = app.launcher_attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0].player.as_deref(),
+        Some(selected_player.as_str())
+    );
+}
+
+#[test]
+fn board_tile_shows_full_matchup_and_warm_state() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 25, 15, 30, 0).unwrap();
+    let game = sunday_game("board-game", "BAL", "KC");
+    let candidates = vec![probe_candidate(&game.game_id, 0, "board feed")];
+    let assets = named_assets(&[("KC", "Kansas City Chiefs"), ("BAL", "Baltimore Ravens")]);
+    let event =
+        stream_hub_shell::board_events(std::slice::from_ref(&game), &candidates, &assets, now)
+            .into_iter()
+            .next()
+            .unwrap();
+    let mut fixture =
+        shell_app::test_support::Fixture::new(vec![game], config::ViewMode::Board).with_clock(now);
+    fixture.assets = assets;
+    fixture.warm_records = vec![fixture_warm_record(&event.event_key, now, WarmState::Fresh)];
+    let (mut harness, _app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+
+    assert!(
+        harness
+            .query_by_label(
+                "Kansas City Chiefs at Baltimore Ravens — Sun 12:00 — 0 candidate(s) — warm: fresh"
+            )
+            .is_some()
+    );
+    assert!(harness.query_by_label_contains("warm: fresh").is_some());
+}
+
+#[test]
+fn board_failed_tile_shows_diagnostics_hint() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 25, 15, 30, 0).unwrap();
+    let game = sunday_game("board-failed-game", "BAL", "KC");
+    let event_key = resolver::event_key_for_game(&game);
+    let mut fixture =
+        shell_app::test_support::Fixture::new(vec![game], config::ViewMode::Board).with_clock(now);
+    fixture.warm_records = vec![fixture_warm_record(&event_key, now, WarmState::Failed)];
+    let (mut harness, _app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+
+    assert!(
+        harness
+            .query_by_label("Warm failed — open Diagnostics")
+            .is_some()
+    );
+}
+
+#[test]
+fn board_watch_launches_game_candidate() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 25, 15, 30, 0).unwrap();
+    let game = sunday_game("board-launch-game", "BAL", "KC");
+    let candidates = vec![probe_candidate(&game.game_id, 0, "board feed")];
+    let player = candidates[0].player.clone().unwrap();
+    let assets = named_assets(&[("KC", "Kansas City Chiefs"), ("BAL", "Baltimore Ravens")]);
+    let event =
+        stream_hub_shell::board_events(std::slice::from_ref(&game), &candidates, &assets, now)
+            .into_iter()
+            .next()
+            .unwrap();
+    let mut fixture =
+        shell_app::test_support::Fixture::new(vec![game], config::ViewMode::Board).with_clock(now);
+    fixture.assets = assets;
+    fixture.candidates = candidates;
+    fixture.warm_records = vec![fixture_warm_record(&event.event_key, now, WarmState::Fresh)];
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+
+    harness
+        .get_by_label(&format!("Watch {}", event.label))
+        .click();
+    harness.run();
+
+    let attempts = app.launcher_attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].player.as_deref(), Some(player.as_str()));
+}
+
+#[test]
+fn board_watch_launches_redzone_candidate() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 25, 15, 30, 0).unwrap();
+    let game = sunday_game("redzone-game", "BAL", "KC");
+    let mut candidate = probe_candidate(REDZONE_GAME_ID, 0, "redzone feed");
+    candidate.channel = Some(ChannelKind::RedZone);
+    candidate.label = "NFL RedZone".into();
+    let player = candidate.player.clone().unwrap();
+    let event_key = resolver::redzone_event_key(&game);
+    let mut fixture =
+        shell_app::test_support::Fixture::new(vec![game], config::ViewMode::Board).with_clock(now);
+    fixture.candidates = vec![candidate];
+    fixture.redzone_available = true;
+    fixture.warm_records = vec![fixture_warm_record(&event_key, now, WarmState::Fresh)];
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+
+    harness
+        .get_all_by_label("Watch NFL RedZone")
+        .next()
+        .unwrap()
+        .click();
+    harness.run();
+
+    let attempts = app.launcher_attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].player.as_deref(), Some(player.as_str()));
+}
+
+#[test]
+fn multiple_board_tiles_keep_independent_window_state() {
+    let _data = TestDataDir::new();
+    let now = Utc.with_ymd_and_hms(2026, 10, 25, 15, 30, 0).unwrap();
+    let games = vec![
+        sunday_game("board-multi-1", "BAL", "KC"),
+        sunday_game("board-multi-2", "DAL", "NYG"),
+    ];
+    let mut candidates = Vec::new();
+    let mut warm_records = Vec::new();
+    for (index, game) in games.iter().enumerate() {
+        let mut candidate = probe_candidate(&game.game_id, index, "board feed");
+        candidate.id = format!("board-candidate-{index}");
+        candidate.player = Some(format!("board-probe-{index}"));
+        candidates.push(candidate);
+        warm_records.push(fixture_warm_record(
+            &resolver::event_key_for_game(game),
+            now,
+            WarmState::Fresh,
+        ));
+    }
+    let mut fixture = shell_app::test_support::Fixture::new(games.clone(), config::ViewMode::Board)
+        .with_clock(now);
+    fixture.assets = named_assets(&[
+        ("KC", "Kansas City Chiefs"),
+        ("BAL", "Baltimore Ravens"),
+        ("DAL", "Dallas Cowboys"),
+        ("NYG", "New York Giants"),
+    ]);
+    fixture.candidates = candidates;
+    fixture.warm_records = warm_records;
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1400.0));
+    harness.run();
+
+    for label in [
+        "Watch Kansas City Chiefs at Baltimore Ravens",
+        "Watch New York Giants at Dallas Cowboys",
+    ] {
+        harness.get_by_label(label).click();
+        harness.run();
+    }
+
+    assert_eq!(app.active_stream_ids().len(), 2);
+    assert_eq!(app.launcher_attempts().len(), 2);
+    assert_eq!(app.layout_records().len(), 2);
+}
+
+#[test]
+fn grid_launch_uses_discovered_candidate() {
+    let _data = TestDataDir::new();
+    let game = sunday_game("discovered-grid-game", "BAL", "KC");
+    let discovered = discovered_candidate(&game, 0, "https://example.invalid/grid-feed");
+    let url = discovered.url.clone();
+    let mut candidate =
+        stream_hub_shell::discovered_to_candidates(&[discovered], std::slice::from_ref(&game))
+            .into_iter()
+            .next()
+            .unwrap();
+    candidate.player = Some("discovered-player".into());
+    let mut fixture = shell_app::test_support::Fixture::new(vec![game], config::ViewMode::Grid);
+    fixture.candidates = vec![candidate];
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+
+    harness.get_by_label("Watch").click();
+    harness.run();
+
+    let attempts = app.launcher_attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].url, url);
+    assert_eq!(attempts[0].player.as_deref(), Some("discovered-player"));
+}
+
+#[test]
+fn discovered_streams_keep_independent_display_assignment() {
+    let _data = TestDataDir::new();
+    let games = vec![
+        sunday_game("discovered-display-1", "BAL", "KC"),
+        sunday_game("discovered-display-2", "DAL", "NYG"),
+    ];
+    let mut candidates = Vec::new();
+    for (index, game) in games.iter().enumerate() {
+        let discovered = discovered_candidate(
+            game,
+            index,
+            &format!("https://example.invalid/feed-{index}"),
+        );
+        let mut candidate =
+            stream_hub_shell::discovered_to_candidates(&[discovered], std::slice::from_ref(game))
+                .into_iter()
+                .next()
+                .unwrap();
+        candidate.id = format!("discovered-display-{index}");
+        candidate.player = Some(format!("discovered-player-{index}"));
+        candidates.push(candidate);
+    }
+    let mut fixture = shell_app::test_support::Fixture::new(games, config::ViewMode::Grid);
+    fixture.candidates = candidates;
+    fixture.displays = Some(vec![
+        test_display("display-1", "Display 1", true),
+        test_display("display-2", "Display 2", false),
+    ]);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+    harness.get_all_by_label("Watch").next().unwrap().click();
+    harness.run();
+    harness.get_all_by_label("Watch").nth(1).unwrap().click();
+    harness.run();
+
+    app.assign_display("discovered-display-0", "display-2");
+    harness.run();
+
+    let records = app.layout_records();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .any(|record| record.display_id == "display-1")
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record.display_id == "display-2")
+    );
+}
+
+#[test]
+fn discovered_layout_bounds_persist_across_restart() {
+    let _data = TestDataDir::new();
+    let game = sunday_game("discovered-persist-game", "BAL", "KC");
+    let discovered = discovered_candidate(&game, 0, "https://example.invalid/persist-feed");
+    let stream_id = discovered.id.clone();
+    let mut candidate =
+        stream_hub_shell::discovered_to_candidates(&[discovered], std::slice::from_ref(&game))
+            .into_iter()
+            .next()
+            .unwrap();
+    candidate.player = Some("discovered-player".into());
+    let mut fixture = shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List);
+    fixture.candidates = vec![candidate];
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+
+    harness.get_by_label("Watch").click();
+    harness.run();
+
+    let saved = stream_hub_core::layout::load_state().unwrap();
+    let saved_record = saved
+        .records
+        .iter()
+        .find(|record| record.stream_id == stream_id)
+        .unwrap();
+    let live_record = app
+        .layout_records()
+        .into_iter()
+        .find(|record| record.stream_id == stream_id)
+        .unwrap();
+    assert_eq!(saved_record.display_id, live_record.display_id);
+    assert_eq!(saved_record.placement, live_record.placement);
+}
+
+#[test]
+fn solve_check_opens_seed_url_and_reports_manual_flow() {
+    let fixture = shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_session_panel(&mut harness);
+    harness.get_by_label("Solve check").click();
+    harness.run();
+
+    let entry = AggregatorRegistry::seed().enabled().next().unwrap().clone();
+    assert_eq!(app.opened_urls(), vec![entry.url]);
+    assert!(app.status().contains("no automated solving"));
+}
+
+#[test]
+fn i_solved_it_reveals_cookie_paste() {
+    let fixture = shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_session_panel(&mut harness);
+    harness.get_by_label("I solved it").click();
+    harness.run();
+
+    assert!(harness.query_by_label("Cookie header:").is_some());
+    assert!(app.status().contains("paste the session cookie"));
+    assert!(app.status().contains("No automated solving"));
+}
+
+#[test]
+fn invalid_cookie_is_rejected_without_warming() {
+    let _data = TestDataDir::new();
+    let fixture = shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_session_panel(&mut harness);
+    harness.get_by_label("I solved it").click();
+    harness.run();
+    fill_text(&mut harness, "Cookie header:", "not-a-cookie");
+    harness.get_by_label("Save session").click();
+    harness.run();
+
+    assert!(app.status().contains("result=rejected"));
+    assert!(app.warm_requests().is_empty());
+}
+
+#[test]
+fn session_import_invalidates_warm_cache_and_retries() {
+    let _data = TestDataDir::new();
+    let now = Utc.with_ymd_and_hms(2026, 10, 25, 15, 30, 0).unwrap();
+    let cache_record = fixture_warm_record("stale-event", now, WarmState::Fresh);
+    warm_cache::write(
+        &config::cache_dir(),
+        vec![cache_record.clone()],
+        now,
+        &Default::default(),
+    )
+    .unwrap();
+    let cache_path = warm_cache::cache_path(&config::cache_dir(), now);
+    assert!(cache_path.exists());
+
+    let mut fixture =
+        shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List).with_clock(now);
+    fixture
+        .services
+        .warm_runner
+        .set_error(Some("retry paused".into()));
+    fixture.warm_records = vec![cache_record];
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_session_panel(&mut harness);
+    harness.get_by_label("I solved it").click();
+    harness.run();
+    fill_text(&mut harness, "Cookie header:", "cf_clearance=redacted123");
+    harness.get_by_label("Save session").click();
+    harness.run();
+
+    assert!(!cache_path.exists());
+    assert_eq!(app.warm_record_count(), 0);
+    assert_eq!(app.warm_requests().len(), 1);
+    assert_eq!(
+        app.warm_requests()[0]
+            .session_headers
+            .get("nflbite-home")
+            .map(String::as_str),
+        Some("cf_clearance=redacted123")
+    );
+    assert_eq!(app.session_cookie_input(), "");
+}
+
+#[test]
+fn session_import_can_unblock_discovered_stream() {
+    let _data = TestDataDir::new();
+    let game = sunday_game("session-unblock-game", "BAL", "KC");
+    let discovered = discovered_candidate(&game, 0, "https://example.invalid/session-feed");
+    let url = discovered.url.clone();
+    let fixture = shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List)
+        .with_warm_outcome(warm_outcome(vec![discovered]));
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_session_panel(&mut harness);
+    harness.get_by_label("I solved it").click();
+    harness.run();
+    fill_text(&mut harness, "Cookie header:", "cf_clearance=redacted123");
+    harness.get_by_label("Save session").click();
+    harness.run();
+
+    for _ in 0..20 {
+        harness.run();
+        if app.candidate_ids().iter().any(|id| id == "discovered-0") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.candidate_ids().iter().any(|id| id == "discovered-0"));
+
+    harness.get_by_label("Watch").click();
+    harness.run();
+
+    let attempts = app.launcher_attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].url, url);
+}
+
+#[test]
+fn session_cookie_value_is_never_rendered() {
+    let _data = TestDataDir::new();
+    let cookie = "cf_clearance=secretcookie123";
+    let fixture = shell_app::test_support::Fixture::new(Vec::new(), config::ViewMode::List);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
+    harness.run();
+    open_session_panel(&mut harness);
+    harness.get_by_label("I solved it").click();
+    harness.run();
+    fill_text(&mut harness, "Cookie header:", cookie);
+    harness.get_by_label("Save session").click();
+    harness.run();
+
+    let rendered = harness
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        rendered
+            .iter()
+            .all(|text| !text.contains("secretcookie123"))
+    );
+    assert_eq!(app.session_cookie_input(), "");
 }

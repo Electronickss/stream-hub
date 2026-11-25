@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "kind": "site_profile",
+  "site_id": "streameast-live",
+  "captured_at": "2026-11-24",
+  "research": {
+    "method": "curl_static_html",
+    "limits": {
+      "timeout_seconds": 15,
+      "max_response_bytes": 16777216,
+      "max_redirects": 3
+    },
+    "scope": "supplied_target_only",
+    "javascript": false,
+    "browser_automation": false,
+    "web_search": false,
+    "challenge_solving": false
+  },
+  "verdict": {
+    "status": "unsupported",
+    "confidence": "high",
+    "reason_code": "sso_redirect_loop",
+    "reason": "Cross-domain SSO handoff followed by a first-party connect redirect cycle; no HTTP 200 body was observed.",
+    "adapter_in_v0_1_3": false
+  },
+  "canonical_url_shapes": [
+    "https://v2.streameast.ga/"
+  ],
+  "landing_path_patterns": [
+    "/"
+  ],
+  "matchup_path_patterns": [],
+  "redzone_path_patterns": [],
+  "stream_path_patterns": [],
+  "dom_selectors": {},
+  "link_label_vocabulary": [],
+  "redirect_behavior": {
+    "cross_domain_sso_handoff": true,
+    "first_party_connect_hop": "/connect.php?redirect=<redacted>",
+    "loop": true,
+    "final_http_status": null,
+    "curl_exit_code": 47,
+    "first_party_event_pages": false
+  },
+  "challenge_markers": [],
+  "accepted_media_mime": [],
+  "media_types_observed": [],
+  "candidate_kinds": [],
+  "required_header_behavior": {
+    "request_headers": "not_observed",
+    "referrer": "not_observed",
+    "origin": "not_observed",
+    "user_agent": "not_observed",
+    "cookie": "none_stored",
+    "session_capture": "<redacted>"
+  },
+  "fixture_cases": [
+    "streameast-live.redirect.fixture.json"
+  ]
+}

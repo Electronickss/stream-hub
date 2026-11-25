@@ -60,12 +60,14 @@ For fake-player CLI tests, `play --once` starts one process and waits for it to 
 
 Tests override this with `STREAM_HUB_DATA_DIR`.
 
-The default config is written to `config.yaml` on first run. Set `source.path` to point at a local source file. Built-in preset IDs can be selected in `source.enabled_presets`.
+The default config is written to `config.yaml` on first run. Aggregator discovery uses `config/v2/aggregators.yaml`; `source.path` remains available as a deprecated compatibility fallback.
 
 ## Documentation
 
-- `docs/schedule.md`: schedule fetching, caching, local CSV behavior, and the RedZone time window.
-- `docs/source-file.md`: local YAML source schema, channel entries, and validation rules.
+- `docs/schedule.md`: schedule fetching, caching, local CSV behavior, view modes, board, and the RedZone time window.
+- `docs/source-file.md`: local YAML source schema, channel entries, validation rules, and ranking.
+- `docs/aggregators.md`: ranked aggregator registry, supported entries, unsupported reasons, and session handoff.
+- `docs/site-research.md`: redacted site profiles and bounded static-HTML research evidence.
 - `docs/playback.md`: player allowlist, process handling, and native multi-display placement.
 - `examples/source.example.yaml`: safe schema example with placeholder-only stream URLs.
 
@@ -77,7 +79,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 bash scripts/verify-audit.sh
 cargo deny check
-openspec validate nfl-streams-client --strict
+openspec validate v0-1-3-aggregator-discovery --strict
 git diff --check
 ```
 
@@ -102,5 +104,5 @@ For verification without publishing, dispatch the Release workflow manually and 
 Behavior changes follow OpenSpec deltas under `openspec/changes`. Add or update scenarios before changing behavior. When the OpenSpec CLI is available, validate with:
 
 ```sh
-openspec validate nfl-streams-client --strict
+openspec validate v0-1-3-aggregator-discovery --strict
 ```
