@@ -1,0 +1,6 @@
+schema: spec-driven
+created: 2026-11-24
+goal: Research user-listed sites, build profile-driven stream parsers, and ship warm aggregator-first game-day launch for v0.1.3
+x-dependencies:
+  - nflverse-schedule-views
+  - source-file-config-ui

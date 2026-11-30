@@ -2,14 +2,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::c_void;
 use std::io::Cursor;
+use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Local, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, Utc};
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use tokio::runtime::Runtime;
 
+use stream_hub_core::aggregator::{self, AggregatorRegistry};
 use stream_hub_core::config::{self, Config, ViewMode};
 use stream_hub_core::discovery::{self, ReqwestDiscoveryHttpClient};
 use stream_hub_core::layout::{
@@ -19,11 +23,407 @@ use stream_hub_core::layout::{
 use stream_hub_core::mpv_ipc;
 use stream_hub_core::playback::{self, LaunchRequest, LaunchedPlayer, PlayerManager};
 use stream_hub_core::reports;
+use stream_hub_core::resolver::{self, DiscoveredCandidate, DiscoveryLimits, EventKind};
 use stream_hub_core::schedule::{
-    self, CacheState, ReqwestScheduleHttpClient, ScheduleProvider, ScheduleSnapshot,
+    self, CacheState, Game, ReqwestScheduleHttpClient, ScheduleProvider, ScheduleSnapshot,
 };
-use stream_hub_core::source::{self, Candidate, ChannelKind};
+use stream_hub_core::session::{self, SessionKey, SessionStore};
+use stream_hub_core::site_profile::{self, SiteProfile};
+use stream_hub_core::source::{
+    self, Candidate, CandidateHealth, CandidateOrigin, ChannelKind, REDZONE_GAME_ID,
+};
 use stream_hub_core::team_assets::{self, TeamAssets};
+use stream_hub_core::warm_cache::{
+    self, CacheLimits, ClickAction, WARM_WAIT_SECONDS, WarmRecord, WarmState,
+};
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+#[derive(Clone)]
+pub struct FnClock<F>(pub F);
+
+impl<F> Clock for FnClock<F>
+where
+    F: Fn() -> DateTime<Utc> + Send + Sync,
+{
+    fn now(&self) -> DateTime<Utc> {
+        (self.0)()
+    }
+}
+
+pub trait SourceFileChooser: Send + Sync {
+    fn choose(&self) -> Option<PathBuf>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopSourceFileChooser;
+
+impl SourceFileChooser for NoopSourceFileChooser {
+    fn choose(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeSourceFileChooser;
+
+impl SourceFileChooser for NativeSourceFileChooser {
+    fn choose(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        let output = ProcessCommand::new("osascript")
+            .arg("-e")
+            .arg("POSIX path of (choose file with prompt \"Choose YAML source\")")
+            .output()
+            .ok()?;
+        #[cfg(target_os = "windows")]
+        let output = ProcessCommand::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'YAML|*.yaml;*.yml'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }",
+            ])
+            .output()
+            .ok()?;
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let output = ProcessCommand::new("zenity")
+            .args(["--file-selection", "--title=Choose YAML source"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let chosen = String::from_utf8(output.stdout).ok()?;
+        let chosen = chosen.trim();
+        (!chosen.is_empty()).then(|| PathBuf::from(chosen))
+    }
+}
+
+pub trait UrlOpener: Send + Sync {
+    fn open(&self, url: &str) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserUrlOpener {
+    command: config::PlayerCommand,
+}
+
+impl BrowserUrlOpener {
+    pub fn new(config: &config::PlayerConfig) -> Self {
+        let command = config
+            .commands
+            .get("browser")
+            .cloned()
+            .unwrap_or_else(|| config::PlayerConfig::default().commands["browser"].clone());
+        Self { command }
+    }
+}
+
+impl UrlOpener for BrowserUrlOpener {
+    fn open(&self, url: &str) -> Result<(), String> {
+        if !source::is_allowed_url(url) {
+            return Err("only https stream and aggregator URLs can be opened".into());
+        }
+        let mut command = playback::build_command("browser", &self.command, url, "");
+        command
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("could not open the default browser: {error}"))
+    }
+}
+
+pub trait PlayerLauncher: Send + Sync {
+    fn launch(&self, request: LaunchRequest) -> Result<LaunchedPlayer, String>;
+    fn stop(&self, stream_id: &str) -> Result<(), String>;
+}
+
+pub struct CorePlayerLauncher {
+    manager: PlayerManager,
+}
+
+impl CorePlayerLauncher {
+    pub fn new(config: &config::PlayerConfig) -> Self {
+        Self {
+            manager: PlayerManager::new(config.clone()),
+        }
+    }
+}
+
+impl PlayerLauncher for CorePlayerLauncher {
+    fn launch(&self, request: LaunchRequest) -> Result<LaunchedPlayer, String> {
+        self.manager
+            .launch(request)
+            .map_err(|error| error.to_string())
+    }
+
+    fn stop(&self, stream_id: &str) -> Result<(), String> {
+        self.manager
+            .stop(stream_id)
+            .map_err(|error| error.to_string())
+    }
+}
+
+pub fn validate_source_input(input: &str) -> Result<Option<PathBuf>, String> {
+    let Some(path) = config::source_path_from_input(input).map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Err(format!("source file does not exist: {}", path.display()));
+    }
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    if !matches!(extension.as_deref(), Some("yaml") | Some("yml")) {
+        return Err("source file must use .yaml or .yml".into());
+    }
+    Ok(Some(path))
+}
+
+pub fn team_nickname(abbreviation: &str) -> Option<&'static str> {
+    let name = team_assets::normalize_abbreviation(abbreviation);
+    Some(match name.as_str() {
+        "ARI" => "Cardinals",
+        "ATL" => "Falcons",
+        "BAL" => "Ravens",
+        "BUF" => "Bills",
+        "CAR" => "Panthers",
+        "CHI" => "Bears",
+        "CIN" => "Bengals",
+        "CLE" => "Browns",
+        "DAL" => "Cowboys",
+        "DEN" => "Broncos",
+        "DET" => "Lions",
+        "GB" => "Packers",
+        "HOU" => "Texans",
+        "IND" => "Colts",
+        "JAX" => "Jaguars",
+        "KC" => "Chiefs",
+        "LV" => "Raiders",
+        "LAC" => "Chargers",
+        "LAR" => "Rams",
+        "MIA" => "Dolphins",
+        "MIN" => "Vikings",
+        "NE" => "Patriots",
+        "NO" => "Saints",
+        "NYG" => "Giants",
+        "NYJ" => "Jets",
+        "PHI" => "Eagles",
+        "PIT" => "Steelers",
+        "SF" => "49ers",
+        "SEA" => "Seahawks",
+        "TB" => "Buccaneers",
+        "TEN" => "Titans",
+        "WAS" => "Commanders",
+        _ => return None,
+    })
+}
+
+pub fn team_identity_text(abbreviation: &str, assets: &TeamAssets) -> String {
+    let normalized = team_assets::normalize_abbreviation(abbreviation);
+    assets
+        .get(&normalized)
+        .and_then(|asset| (!asset.team_name.trim().is_empty()).then(|| asset.team_name.clone()))
+        .unwrap_or(normalized)
+}
+
+pub fn matchup_identity_text(away: &str, home: &str, assets: &TeamAssets) -> String {
+    format!(
+        "{} at {}",
+        team_identity_text(away, assets),
+        team_identity_text(home, assets)
+    )
+}
+
+pub fn assets_with_aliases(assets: &TeamAssets) -> TeamAssets {
+    let mut aliased = assets.clone();
+    for (abbreviation, team) in aliased.teams.iter_mut() {
+        if let Some(nickname) = team_nickname(abbreviation) {
+            let lower = team.team_name.to_ascii_lowercase();
+            if !lower.contains(&nickname.to_ascii_lowercase()) {
+                team.team_name = format!("{} {}", team.team_name, nickname);
+            }
+        }
+    }
+    aliased
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardEvent {
+    pub event_id: String,
+    pub event_key: String,
+    pub league: String,
+    pub kind: EventKind,
+    pub kickoff_at: DateTime<Utc>,
+    pub label: String,
+    pub candidate_count: usize,
+}
+
+pub fn board_events(
+    games: &[Game],
+    candidates: &[Candidate],
+    assets: &TeamAssets,
+    now: DateTime<Utc>,
+) -> Vec<BoardEvent> {
+    let mut events = Vec::new();
+    for game in games {
+        let event_key = resolver::event_key_for_game(game);
+        let candidate_count = candidates
+            .iter()
+            .filter(|candidate| candidate.game_id == game.game_id && candidate.eligible())
+            .count();
+        events.push(BoardEvent {
+            event_id: game.game_id.clone(),
+            event_key,
+            league: game.league.clone(),
+            kind: EventKind::Game,
+            kickoff_at: game.kickoff_utc,
+            label: matchup_identity_text(&game.away_team, &game.home_team, assets),
+            candidate_count,
+        });
+    }
+    if resolver::redzone_window_active(games, now)
+        || source::best_for_channel(candidates, ChannelKind::RedZone).is_some()
+    {
+        let event = games
+            .iter()
+            .find(|game| game.league.eq_ignore_ascii_case("nfl"))
+            .cloned()
+            .unwrap_or_else(|| {
+                games
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| stream_hub_core::schedule::Game {
+                        league: "NFL".into(),
+                        season: now.year() as u16,
+                        game_type: "REG".into(),
+                        week: 0,
+                        gameday: now.with_timezone(&Local).date_naive(),
+                        kickoff_utc: now,
+                        home_team: "NFL".into(),
+                        away_team: "NFL".into(),
+                        game_id: REDZONE_GAME_ID.into(),
+                    })
+            });
+        let candidate_count = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.channel == Some(ChannelKind::RedZone) && candidate.eligible()
+            })
+            .count();
+        events.push(BoardEvent {
+            event_id: REDZONE_GAME_ID.into(),
+            event_key: resolver::redzone_event_key(&event),
+            league: event.league.clone(),
+            kind: EventKind::Redzone,
+            kickoff_at: event.kickoff_utc,
+            label: "NFL RedZone".into(),
+            candidate_count,
+        });
+    }
+    events
+}
+
+pub fn warm_state_for(records: &[WarmRecord], event_key: &str, now: DateTime<Utc>) -> WarmState {
+    records
+        .iter()
+        .find(|record| record.event_key == event_key)
+        .map(|record| record.state_at(now))
+        .unwrap_or(WarmState::Missing)
+}
+
+impl App {
+    #[allow(dead_code)]
+    pub fn last_warm_notice(&self) -> Option<&str> {
+        self.last_warm_notice.as_deref()
+    }
+}
+
+pub fn board_tile_label(event: &BoardEvent, state: WarmState) -> String {
+    format!(
+        "{} — {} — {} candidate(s) — warm: {}",
+        event.label,
+        event.kickoff_at.with_timezone(&Local).format("%a %H:%M"),
+        event.candidate_count,
+        state.as_str()
+    )
+}
+
+pub fn auto_warm_required(previous: DateTime<Utc>, current: DateTime<Utc>) -> bool {
+    warm_cache::crosses_eleven(previous, current)
+}
+
+fn game_id_for_event_key(games: &[Game], event_key: &str) -> Option<String> {
+    games
+        .iter()
+        .find(|game| resolver::event_key_for_game(game) == event_key)
+        .map(|game| game.game_id.clone())
+}
+
+pub fn session_header_for(
+    store: &SessionStore,
+    registry: &AggregatorRegistry,
+    aggregator_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    session_headers_for(store, registry, aggregator_id, now)
+        .into_values()
+        .next()
+}
+
+pub fn session_headers_for(
+    store: &SessionStore,
+    registry: &AggregatorRegistry,
+    aggregator_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, String> {
+    let entries: Vec<_> = match aggregator_id {
+        Some(id) => registry.by_id(id).into_iter().collect(),
+        None => registry.enabled().collect(),
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let key = SessionKey::from_url(&entry.id, &entry.url).ok()?;
+            let header = store.header(&key, now).ok().flatten()?;
+            Some((entry.id.clone(), header))
+        })
+        .collect()
+}
+
+pub fn discovered_to_candidates(
+    discovered: &[DiscoveredCandidate],
+    games: &[Game],
+) -> Vec<Candidate> {
+    discovered
+        .iter()
+        .map(|candidate| {
+            let mut legacy = candidate.clone().into_legacy();
+            let game_id = if candidate.event_kind == EventKind::Redzone {
+                REDZONE_GAME_ID.to_owned()
+            } else {
+                game_id_for_event_key(games, &candidate.event_key)
+                    .unwrap_or_else(|| candidate.event_key.clone())
+            };
+            legacy.game_id = game_id;
+            legacy.priority = 1_000_000_i32
+                .saturating_sub(candidate.aggregator_rank as i32 * 1_000)
+                .saturating_sub(candidate.order as i32);
+            legacy
+        })
+        .collect()
+}
 
 pub fn run() -> Result<(), String> {
     run_with_args(&env::args().collect::<Vec<_>>())
@@ -45,7 +445,7 @@ pub fn run_with_args(args: &[String]) -> Result<(), String> {
 }
 
 pub fn apply_source_path_input(config: &mut Config, input: &str) -> Result<String, String> {
-    let path = config::source_path_from_input(input).map_err(|error| error.to_string())?;
+    let path = validate_source_input(input)?;
     let mut updated = config.clone();
     updated.source.path = path;
     config::save(&updated).map_err(|error| error.to_string())?;
@@ -199,6 +599,8 @@ pub fn settings_option_labels() -> Vec<&'static str> {
         "Lookahead days",
         "Default view mode",
         "Team assets",
+        "Warm now",
+        "Session handoff",
     ]
 }
 
@@ -211,12 +613,19 @@ pub fn interactive_control_labels() -> Vec<&'static str> {
         "List",
         "Detail",
         "Grid",
+        "Board",
         "Apply lookahead",
         "Refresh assets",
         "Inspect",
         "Launch",
-        "Save",
+        "Launch chosen",
+        "Choose stream",
+        "Choose file",
         "Clear",
+        "Solve check",
+        "I solved it",
+        "Save session",
+        "Delete session",
         "Stop",
     ]);
     labels
@@ -228,18 +637,34 @@ pub enum GridAction {
     Watch(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionPanelState {
+    pub aggregator_ids: Vec<String>,
+    pub selected_id: String,
+    pub cookie_input: String,
+    pub input_visible: bool,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsControlState {
     pub source_path_input: String,
     pub lookahead_input: String,
     pub view_mode: ViewMode,
     pub assets_enabled: bool,
-    pub save_source: bool,
+    pub choose_source: bool,
+    pub chosen_source: Option<PathBuf>,
     pub clear_source: bool,
     pub apply_lookahead: bool,
     pub refresh_assets: bool,
+    pub warm_now: bool,
+    pub solve_check: bool,
+    pub solved_clicked: bool,
+    pub save_session: bool,
+    pub delete_session: bool,
     pub pending_mode: Option<ViewMode>,
     pub pending_assets: Option<bool>,
+    pub session: SessionPanelState,
 }
 
 impl Default for SettingsControlState {
@@ -249,12 +674,19 @@ impl Default for SettingsControlState {
             lookahead_input: "7".into(),
             view_mode: ViewMode::List,
             assets_enabled: true,
-            save_source: false,
+            choose_source: false,
+            chosen_source: None,
             clear_source: false,
             apply_lookahead: false,
             refresh_assets: false,
+            warm_now: false,
+            solve_check: false,
+            solved_clicked: false,
+            save_session: false,
+            delete_session: false,
             pending_mode: None,
             pending_assets: None,
+            session: SessionPanelState::default(),
         }
     }
 }
@@ -332,15 +764,35 @@ pub fn render_game_grid<F>(
 }
 
 pub fn render_settings_controls(ui: &mut egui::Ui, state: &mut SettingsControlState) {
+    render_settings_controls_with(ui, state, &NoopSourceFileChooser);
+}
+
+pub fn render_settings_controls_with(
+    ui: &mut egui::Ui,
+    state: &mut SettingsControlState,
+    chooser: &dyn SourceFileChooser,
+) {
     ui.collapsing("Settings", |ui| {
         ui.horizontal(|ui| {
             let source_label = ui.label("Source file:");
-            ui.text_edit_singleline(&mut state.source_path_input)
+            let response = ui
+                .text_edit_singleline(&mut state.source_path_input)
                 .labelled_by(source_label.id);
-            state.save_source = ui.button("Save").clicked();
             state.clear_source = ui.button("Clear").clicked();
+            state.choose_source = ui.button("Choose file").clicked();
+            if state.choose_source {
+                state.chosen_source = chooser.choose();
+                if let Some(path) = &state.chosen_source {
+                    state.source_path_input = path.to_string_lossy().into_owned();
+                }
+            }
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                state.chosen_source = validate_source_input(&state.source_path_input)
+                    .ok()
+                    .flatten();
+            }
         });
-        ui.label("Use an absolute path or ~/path. The file is read again on refresh.");
+        ui.label("Use an absolute path or ~/path, then press Enter to commit. The file is read again on refresh.");
         ui.horizontal(|ui| {
             let lookahead_label = ui.label("Lookahead days:");
             ui.text_edit_singleline(&mut state.lookahead_input)
@@ -350,13 +802,15 @@ pub fn render_settings_controls(ui: &mut egui::Ui, state: &mut SettingsControlSt
         ui.label("Accepted range: 1 to 30 days, using local dates.");
         ui.horizontal(|ui| {
             ui.label("Default view mode:");
-            if ui
-                .radio_value(&mut state.view_mode, ViewMode::List, "List")
-                .union(ui.radio_value(&mut state.view_mode, ViewMode::Detail, "Detail"))
-                .union(ui.radio_value(&mut state.view_mode, ViewMode::Grid, "Grid"))
-                .clicked()
-            {
-                state.pending_mode = Some(state.view_mode);
+            for (mode, label) in [
+                (ViewMode::List, "List"),
+                (ViewMode::Detail, "Detail"),
+                (ViewMode::Grid, "Grid"),
+                (ViewMode::Board, "Board"),
+            ] {
+                if ui.radio_value(&mut state.view_mode, mode, label).clicked() {
+                    state.pending_mode = Some(mode);
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -367,6 +821,40 @@ pub fn render_settings_controls(ui: &mut egui::Ui, state: &mut SettingsControlSt
                 state.pending_assets = Some(state.assets_enabled);
             }
             state.refresh_assets = ui.button("Refresh assets").clicked();
+            state.warm_now = ui.button("Warm now").clicked();
+        });
+        ui.collapsing("Session handoff", |ui| {
+            let ids = state.session.aggregator_ids.clone();
+            egui::ComboBox::from_label("Aggregator")
+                .selected_text(if state.session.selected_id.is_empty() {
+                    "none"
+                } else {
+                    &state.session.selected_id
+                })
+                .show_ui(ui, |ui| {
+                    for id in &ids {
+                        if ui
+                            .selectable_label(state.session.selected_id == *id, id)
+                            .clicked()
+                        {
+                            state.session.selected_id = id.clone();
+                        }
+                    }
+                });
+            state.solve_check = ui.button("Solve check").clicked();
+            state.solved_clicked = ui.button("I solved it").clicked();
+            if state.session.input_visible || state.solved_clicked {
+                ui.horizontal(|ui| {
+                    let cookie_label = ui.label("Cookie header:");
+                    ui.text_edit_singleline(&mut state.session.cookie_input)
+                        .labelled_by(cookie_label.id);
+                });
+                state.save_session = ui.button("Save session").clicked();
+            }
+            state.delete_session = ui.button("Delete session").clicked();
+            if !state.session.status.is_empty() {
+                ui.label(&state.session.status);
+            }
         });
     });
 }
@@ -475,6 +963,110 @@ fn smoke_test() -> Result<(), String> {
         warnings.len()
     );
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct WarmRequest {
+    pub registry: AggregatorRegistry,
+    pub profiles: Vec<SiteProfile>,
+    pub games: Vec<Game>,
+    pub assets: TeamAssets,
+    pub session_headers: BTreeMap<String, String>,
+    pub limits: DiscoveryLimits,
+    pub now: DateTime<Utc>,
+    pub timeout: Duration,
+    pub config_fingerprint: String,
+    pub profile_fingerprint: String,
+    pub cache_generation: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WarmOutcome {
+    pub discovered: Vec<DiscoveredCandidate>,
+    pub warnings: Vec<String>,
+    pub pages_fetched: usize,
+}
+
+pub trait WarmDiscoveryRunner: Send + Sync {
+    fn run(&self, request: &WarmRequest) -> Result<WarmOutcome, String>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NetworkWarmRunner;
+
+impl WarmDiscoveryRunner for NetworkWarmRunner {
+    fn run(&self, request: &WarmRequest) -> Result<WarmOutcome, String> {
+        let runtime = Runtime::new().map_err(|error| error.to_string())?;
+        runtime.block_on(async {
+            let http = ReqwestDiscoveryHttpClient::new(request.timeout)
+                .map_err(|error| error.to_string())?;
+            let mut output = resolver::discover_with_session(
+                &request.registry,
+                &request.profiles,
+                &request.games,
+                &http,
+                &request.limits,
+                request.now,
+                &request.session_headers,
+                Some(&request.assets),
+            )
+            .await;
+            resolver::probe_health(
+                &mut output.candidates,
+                &http,
+                &request.limits,
+                &mut output.warnings,
+            )
+            .await;
+            Ok(WarmOutcome {
+                discovered: output.candidates,
+                warnings: output.warnings,
+                pages_fetched: output.pages_fetched,
+            })
+        })
+    }
+}
+
+fn warm_records_from_outcome(outcome: &WarmOutcome, request: &WarmRequest) -> Vec<WarmRecord> {
+    let mut grouped: BTreeMap<String, Vec<DiscoveredCandidate>> = BTreeMap::new();
+    let mut kinds: BTreeMap<String, EventKind> = BTreeMap::new();
+    for candidate in &outcome.discovered {
+        grouped
+            .entry(candidate.event_key.clone())
+            .or_default()
+            .push(candidate.clone());
+        kinds.insert(candidate.event_key.clone(), candidate.event_kind);
+    }
+    grouped
+        .into_iter()
+        .map(|(event_key, candidates)| {
+            let event_kind = kinds.get(&event_key).copied().unwrap_or(EventKind::Game);
+            let kickoff_at = if event_kind == EventKind::Redzone {
+                None
+            } else {
+                request
+                    .games
+                    .iter()
+                    .find(|game| resolver::event_key_for_game(game) == event_key)
+                    .map(|game| game.kickoff_utc)
+            };
+            warm_cache::record_from_candidates(
+                event_key,
+                event_kind,
+                candidates,
+                outcome.pages_fetched,
+                kickoff_at,
+                request.now,
+                &request.config_fingerprint,
+                &request.profile_fingerprint,
+            )
+        })
+        .collect()
+}
+
+fn write_warm_records(records: Vec<WarmRecord>, now: DateTime<Utc>) -> Result<(), String> {
+    warm_cache::write(&config::cache_dir(), records, now, &CacheLimits::default())
+        .map_err(|error| error.to_string())
 }
 
 fn displays_from_frame(frame: &eframe::Frame) -> Vec<Display> {
@@ -734,6 +1326,13 @@ struct ActiveWindow {
     launched: LaunchedPlayer,
 }
 
+#[derive(Debug, Clone)]
+struct PendingWarmClick {
+    event: BoardEvent,
+    seconds: u8,
+    started: DateTime<Utc>,
+}
+
 struct App {
     runtime: Runtime,
     config: Config,
@@ -748,7 +1347,7 @@ struct App {
     layout_mode: LayoutMode,
     native_display: NativeDisplay,
     layout_state: LayoutState,
-    players: PlayerManager,
+    launcher: Arc<dyn PlayerLauncher>,
     active: BTreeMap<String, ActiveWindow>,
     source_path_input: String,
     lookahead_input: String,
@@ -760,6 +1359,27 @@ struct App {
     last_display_check: Instant,
     refresh_task: Option<JoinHandle<Result<LoadedData, String>>>,
     refresh_notice: Option<String>,
+    clock: Arc<dyn Clock>,
+    source_chooser: Arc<dyn SourceFileChooser>,
+    url_opener: Arc<dyn UrlOpener>,
+    warm_runner: Arc<dyn WarmDiscoveryRunner>,
+    session_store: Arc<SessionStore>,
+    registry: AggregatorRegistry,
+    profiles: Vec<SiteProfile>,
+    config_fingerprint: String,
+    profile_fingerprint: String,
+    warm_records: Vec<WarmRecord>,
+    warm_task: Option<JoinHandle<Result<(WarmOutcome, WarmRequest), String>>>,
+    warm_notice: Option<String>,
+    last_warm_notice: Option<String>,
+    pending_click: Option<PendingWarmClick>,
+    last_warm_check: DateTime<Utc>,
+    selected_aggregator_id: String,
+    session_cookie_input: String,
+    session_input_visible: bool,
+    session_status: String,
+    choose_stream_mode: bool,
+    chosen_stream_id: Option<String>,
 }
 
 impl App {
@@ -779,9 +1399,46 @@ impl App {
             .unwrap_or_default();
         let lookahead_input = config.schedule.lookahead_days.to_string();
         let view_mode = config.view.mode;
+        let mut config_warnings = warnings;
+        match aggregator::migrate_legacy_presets(
+            &config::config_dir(),
+            &config,
+            &discovery::built_in_presets(),
+        ) {
+            Ok(warnings) => config_warnings.extend(warnings),
+            Err(error) => config_warnings.push(format!("legacy preset migration failed: {error}")),
+        }
+        let registry = aggregator::AggregatorRegistry::load(&config::config_dir())
+            .unwrap_or_else(|_| AggregatorRegistry::seed());
+        let profiles = site_profile::built_in_profiles();
+        let config_fingerprint = registry.fingerprint();
+        let profile_fingerprint = site_profile::profiles_fingerprint(&profiles);
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let session_store = Arc::new(SessionStore::new(config::data_dir()));
+        let session_status = session_store.status().message();
+        let selected_aggregator_id = registry
+            .enabled()
+            .next()
+            .or_else(|| registry.aggregators.first())
+            .map(|entry| entry.id.clone())
+            .unwrap_or_default();
+        let now = clock.now();
+        let mut warm_warnings = Vec::new();
+        let warm_records = warm_cache::load(
+            &config::cache_dir(),
+            now,
+            &config_fingerprint,
+            &profile_fingerprint,
+            &mut warm_warnings,
+        );
+        config_warnings.extend(warm_warnings);
+        let launcher: Arc<dyn PlayerLauncher> = Arc::new(CorePlayerLauncher::new(&config.player));
+        let url_opener: Arc<dyn UrlOpener> = Arc::new(BrowserUrlOpener::new(&config.player));
+        let source_chooser: Arc<dyn SourceFileChooser> = Arc::new(NativeSourceFileChooser);
+        let warm_runner: Arc<dyn WarmDiscoveryRunner> = Arc::new(NetworkWarmRunner);
         let mut app = Self {
             runtime,
-            players: PlayerManager::new(config.player.clone()),
+            launcher,
             config,
             games: Vec::new(),
             candidates: Vec::new(),
@@ -801,11 +1458,35 @@ impl App {
             selected_game_id: String::new(),
             assets: empty_assets(),
             texture_cache: HashMap::new(),
-            config_warnings: warnings,
+            config_warnings,
             last_display_check: Instant::now() - Duration::from_secs(2),
             refresh_task: None,
             refresh_notice: None,
+            clock,
+            source_chooser,
+            url_opener,
+            warm_runner,
+            session_store,
+            registry,
+            profiles,
+            config_fingerprint,
+            profile_fingerprint,
+            warm_records,
+            warm_task: None,
+            warm_notice: None,
+            last_warm_notice: None,
+            pending_click: None,
+            last_warm_check: now,
+            selected_aggregator_id,
+            session_cookie_input: String::new(),
+            session_input_visible: false,
+            session_status,
+            choose_stream_mode: false,
+            chosen_stream_id: None,
         };
+        if warm_cache::warm_trigger(app.clock.now()) {
+            app.start_warm_pass(None, Some("Warm window started"));
+        }
         app.refresh();
         Ok(app)
     }
@@ -832,12 +1513,21 @@ impl App {
             let _ = task.join();
         }
         let config = self.config.clone();
+        let runner = Arc::clone(&self.warm_runner);
+        let store = Arc::clone(&self.session_store);
+        let clock = Arc::clone(&self.clock);
         self.refresh_task = Some(std::thread::spawn(move || {
             let runtime = match Runtime::new() {
                 Ok(runtime) => runtime,
                 Err(error) => return Err(error.to_string()),
             };
-            runtime.block_on(load_data(&config))
+            runtime.block_on(load_data_with_services(
+                &config,
+                runner.as_ref(),
+                store.as_ref(),
+                clock.as_ref(),
+                None,
+            ))
         }));
         self.refresh_notice = notice;
         self.status = match &self.refresh_notice {
@@ -862,12 +1552,204 @@ impl App {
         self.apply_loaded(result);
     }
 
+    fn check_auto_warm(&mut self, now: DateTime<Utc>) {
+        if auto_warm_required(self.last_warm_check, now) && self.warm_task.is_none() {
+            self.start_warm_pass(None, Some("Automatic warm window started"));
+        }
+        self.last_warm_check = now;
+    }
+
+    fn poll_warm(&mut self) {
+        if !self
+            .warm_task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            return;
+        }
+        let task = self.warm_task.take().expect("finished warm task");
+        let result = match task.join() {
+            Ok(result) => result,
+            Err(_) => Err("warm thread panicked".into()),
+        };
+        let now = self.clock.now();
+        let mut status = match result {
+            Ok((outcome, request)) => {
+                if request.cache_generation != warm_cache::generation() {
+                    "Warm pass superseded by a session change".to_owned()
+                } else {
+                    let records = warm_records_from_outcome(&outcome, &request);
+                    if let Err(error) = write_warm_records(records, now) {
+                        self.warnings
+                            .push(format!("warm cache could not be written: {error}"));
+                    }
+                    let mut warnings = Vec::new();
+                    self.warm_records = warm_cache::load(
+                        &config::cache_dir(),
+                        now,
+                        &self.config_fingerprint,
+                        &self.profile_fingerprint,
+                        &mut warnings,
+                    );
+                    self.warnings.extend(warnings);
+                    self.warnings.extend(outcome.warnings.clone());
+                    self.apply_warm_candidates(&outcome);
+                    format!(
+                        "Warmed {} candidate(s) from {} page(s)",
+                        outcome.discovered.len(),
+                        outcome.pages_fetched
+                    )
+                }
+            }
+            Err(error) => {
+                self.warnings.push(format!("warm pass failed: {error}"));
+                format!("Warm pass failed: {error}")
+            }
+        };
+        if let Some(notice) = self.warm_notice.take() {
+            status = format!("{notice}; {status}");
+        }
+        self.status = status;
+    }
+
+    fn apply_warm_candidates(&mut self, outcome: &WarmOutcome) {
+        let mut candidates: Vec<Candidate> = self
+            .candidates
+            .iter()
+            .filter(|candidate| !matches!(candidate.origin, CandidateOrigin::Discovered { .. }))
+            .cloned()
+            .collect();
+        candidates.extend(discovered_to_candidates(&outcome.discovered, &self.games));
+        let mut warnings = Vec::new();
+        let mut matched = source::match_candidates(candidates, &self.games, &mut warnings);
+        source::rank_candidates(&mut matched);
+        self.warnings.extend(warnings);
+        self.candidates = matched;
+        self.redzone_available =
+            redzone_control_available(&self.games, &self.candidates, self.clock.now());
+    }
+
+    fn start_warm_pass(&mut self, aggregator_id: Option<String>, notice: Option<&str>) {
+        if self
+            .warm_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            self.status = "Warm pass already in progress...".into();
+            return;
+        }
+        if let Some(task) = self.warm_task.take() {
+            let _ = task.join();
+        }
+        let now = self.clock.now();
+        let limits = DiscoveryLimits {
+            max_bytes: self.config.schedule.max_response_bytes,
+            ..DiscoveryLimits::default()
+        };
+        let request = WarmRequest {
+            registry: self.registry.clone(),
+            profiles: self.profiles.clone(),
+            games: self.games.clone(),
+            assets: assets_with_aliases(&self.assets),
+            session_headers: session_headers_for(
+                &self.session_store,
+                &self.registry,
+                aggregator_id.as_deref(),
+                now,
+            ),
+            limits,
+            now,
+            timeout: Duration::from_secs(self.config.schedule.timeout_seconds),
+            config_fingerprint: self.config_fingerprint.clone(),
+            profile_fingerprint: self.profile_fingerprint.clone(),
+            cache_generation: warm_cache::generation(),
+        };
+        let runner = Arc::clone(&self.warm_runner);
+        self.warm_task = Some(std::thread::spawn(move || {
+            runner.run(&request).map(|outcome| (outcome, request))
+        }));
+        self.warm_notice = notice.map(str::to_owned);
+        self.last_warm_notice = self.warm_notice.clone();
+        self.status = "Warming candidates...".into();
+    }
+
+    fn warm_state(&self, event_key: &str) -> WarmState {
+        if self
+            .warm_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return WarmState::Warming;
+        }
+        warm_state_for(&self.warm_records, event_key, self.clock.now())
+    }
+
+    fn board_click(&mut self, event: &BoardEvent) {
+        let state = self.warm_state(&event.event_key);
+        match warm_cache::click_action(state) {
+            ClickAction::Launch => self.launch_event(event, "fresh warm cache"),
+            ClickAction::LaunchAndRefresh => {
+                self.launch_event(event, "stale warm cache");
+                self.start_warm_pass(None, Some("Refreshing warm cache"));
+            }
+            ClickAction::WaitForWarm { seconds } => {
+                self.pending_click = Some(PendingWarmClick {
+                    event: event.clone(),
+                    seconds,
+                    started: self.clock.now(),
+                });
+                self.status = format!("Warming in progress; waiting up to {seconds}s");
+            }
+            ClickAction::StartWarmAndWait { seconds } => {
+                self.start_warm_pass(None, Some("Starting bounded warm pass"));
+                self.pending_click = Some(PendingWarmClick {
+                    event: event.clone(),
+                    seconds,
+                    started: self.clock.now(),
+                });
+                self.status = format!("Warming {WARM_WAIT_SECONDS}s before launch");
+            }
+        }
+    }
+
+    fn launch_event(&mut self, event: &BoardEvent, source: &str) {
+        if event.kind == EventKind::Redzone {
+            self.watch_redzone();
+        } else {
+            self.watch_game(&event.event_id);
+        }
+        self.status.push_str(&format!(" ({source})"));
+    }
+
+    fn poll_pending_click(&mut self) {
+        let Some(pending) = self.pending_click.clone() else {
+            return;
+        };
+        let deadline = pending
+            .started
+            .checked_add_signed(ChronoDuration::seconds(pending.seconds as i64));
+        if deadline.is_some_and(|deadline| self.clock.now() < deadline) {
+            return;
+        }
+        let state = self.warm_state(&pending.event.event_key);
+        if matches!(state, WarmState::Fresh | WarmState::Stale) {
+            self.launch_event(&pending.event, "warm click completed");
+        } else {
+            self.status = "Warm pass did not produce a fresh stream; open Diagnostics".into();
+            self.warnings.push(format!(
+                "warm click for {} ended in {:?}; no fresh candidate was available",
+                pending.event.event_key, state
+            ));
+        }
+        self.pending_click = None;
+    }
+
     fn apply_loaded(&mut self, result: Result<LoadedData, String>) {
         let notice = self.refresh_notice.take();
         let mut status = match result {
             Ok(loaded) => {
                 let days = self.config.schedule.lookahead_days;
-                let visible_games = games_for_lookahead(&loaded.games, Utc::now(), days);
+                let visible_games = games_for_lookahead(&loaded.games, self.clock.now(), days);
                 let total_games = loaded.games.len();
                 self.games = visible_games;
                 self.candidates = loaded.candidates;
@@ -928,7 +1810,11 @@ impl App {
 
     fn save_source_path(&mut self) {
         let input = self.source_path_input.clone();
-        let status = match apply_source_path_input(&mut self.config, &input) {
+        self.commit_source_path(&input);
+    }
+
+    fn commit_source_path(&mut self, input: &str) {
+        let status = match apply_source_path_input(&mut self.config, input) {
             Ok(status) => status,
             Err(error) => {
                 self.status = format!("Could not save source path: {error}");
@@ -937,6 +1823,112 @@ impl App {
         };
         self.reload_config_warnings();
         self.refresh_with_notice(status);
+    }
+
+    fn choose_source_path(&mut self, path: PathBuf) {
+        self.source_path_input = path.to_string_lossy().into_owned();
+        self.commit_source_path(&self.source_path_input.clone());
+    }
+
+    fn session_key_for_selected(&self) -> Option<SessionKey> {
+        let entry = self.registry.by_id(&self.selected_aggregator_id)?;
+        SessionKey::from_url(&entry.id, &entry.url).ok()
+    }
+
+    fn solve_check(&mut self) {
+        let Some(entry) = self.registry.by_id(&self.selected_aggregator_id).cloned() else {
+            self.status = "Select an aggregator before starting a solve check".into();
+            return;
+        };
+        match self.url_opener.open(&entry.url) {
+            Ok(()) => {
+                self.status = format!(
+                    "Opened {} for a manual solve check; no automated solving is performed",
+                    entry.id
+                )
+            }
+            Err(error) => self.status = format!("Could not open {}: {error}", entry.id),
+        }
+    }
+
+    fn i_solved_it(&mut self) {
+        self.session_input_visible = true;
+        self.status = format!(
+            "Marked {} solved; paste the session cookie to save it. No automated solving is performed",
+            self.selected_aggregator_id
+        );
+    }
+
+    fn import_session(&mut self, cookie: &str) {
+        let Some(key) = self.session_key_for_selected() else {
+            self.status = "Select an aggregator before saving a session".into();
+            return;
+        };
+        let bytes = cookie.len();
+        match self.session_store.store(&key, cookie, self.clock.now()) {
+            Ok(_) => {
+                if let Err(error) = warm_cache::invalidate(&config::cache_dir()) {
+                    self.warnings
+                        .push(format!("warm cache invalidation failed: {error}"));
+                }
+                self.warm_records.clear();
+                self.session_input_visible = false;
+                self.session_cookie_input.clear();
+                self.session_status = self.session_status_text();
+                self.status = format!(
+                    "{}; retrying a bounded warm pass",
+                    session::diagnostic(&key, bytes, "stored")
+                );
+                self.start_warm_pass(
+                    Some(key.aggregator_id.clone()),
+                    Some("Manual session imported"),
+                );
+            }
+            Err(error) => {
+                self.status = format!("{}: {error}", session::diagnostic(&key, bytes, "rejected"));
+            }
+        }
+    }
+
+    fn delete_session(&mut self) {
+        let Some(key) = self.session_key_for_selected() else {
+            self.status = "Select an aggregator before deleting a session".into();
+            return;
+        };
+        let bytes = self.session_cookie_input.len();
+        match self.session_store.delete(&key) {
+            Ok(()) => {
+                self.session_status = self.session_status_text();
+                self.status = session::diagnostic(&key, bytes, "deleted");
+            }
+            Err(error) => {
+                self.status = format!(
+                    "{}: {error}",
+                    session::diagnostic(&key, bytes, "delete_failed")
+                )
+            }
+        }
+    }
+
+    fn session_status_text(&self) -> String {
+        let Some(key) = self.session_key_for_selected() else {
+            return "no aggregator selected".into();
+        };
+        match self.session_store.metadata(&key) {
+            Ok(Some(metadata)) if self.clock.now() >= metadata.expires_at => {
+                "session expired; run Solve check again".into()
+            }
+            Ok(Some(metadata)) => format!(
+                "session stored for {}; expires {}",
+                metadata.host,
+                metadata
+                    .expires_at
+                    .with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M")
+            ),
+            Ok(None) => "no session stored; run Solve check if discovery is blocked".into(),
+            Err(error) => format!("session status unavailable: {error}"),
+        }
     }
 
     fn save_lookahead(&mut self) {
@@ -981,15 +1973,26 @@ impl App {
         self.refresh_with_notice("Team assets refreshed");
     }
 
+    fn eligible_candidates_for(&self, game_id: &str) -> Vec<Candidate> {
+        let mut candidates: Vec<Candidate> = self
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.game_id == game_id && candidate.eligible())
+            .cloned()
+            .collect();
+        source::rank_candidates(&mut candidates);
+        candidates
+    }
+
     fn watch_game(&mut self, game_id: &str) {
-        let Some(candidate) = source::best_for_game(&self.candidates, game_id) else {
+        let candidates = self.eligible_candidates_for(game_id);
+        if candidates.is_empty() {
             self.status = format!(
                 "No healthy stream is available for {game_id}; other games remain playable"
             );
             return;
-        };
-        let chosen = candidate.clone();
-        self.launch_candidate(chosen, game_id);
+        }
+        self.launch_with_fallback(candidates, game_id);
     }
 
     fn watch_redzone(&mut self) {
@@ -997,16 +2000,58 @@ impl App {
             self.status = "RedZone is not available outside the Sunday window or without a healthy channel feed".into();
             return;
         }
-        let Some(candidate) = source::best_for_channel(&self.candidates, ChannelKind::RedZone)
-        else {
+        let candidates: Vec<Candidate> = self
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.channel == Some(ChannelKind::RedZone) && candidate.eligible()
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
             self.status = "No healthy RedZone feed is available".into();
             return;
-        };
-        let chosen = candidate.clone();
-        self.launch_candidate(chosen, "RedZone");
+        }
+        self.launch_with_fallback(candidates, "RedZone");
     }
 
-    fn launch_candidate(&mut self, chosen: Candidate, label: &str) {
+    fn launch_with_fallback(&mut self, candidates: Vec<Candidate>, label: &str) {
+        let mut errors = Vec::new();
+        for candidate in candidates.into_iter().take(3) {
+            match self.launch_candidate(candidate.clone(), label) {
+                Ok(()) => return,
+                Err(error) => errors.push(format!("{}: {error}", candidate.id)),
+            }
+        }
+        if errors.len() >= 3 {
+            self.status = format!(
+                "Three launch attempts failed for {label}; open Diagnostics: {}",
+                errors.join("; ")
+            );
+        } else {
+            self.status = format!("No launchable stream for {label}: {}", errors.join("; "));
+        }
+        self.warnings.push(format!(
+            "launch fallback failed for {label}: {}",
+            errors.join("; ")
+        ));
+    }
+
+    fn mark_candidate_failed(&mut self, candidate_id: &str, error: &str) {
+        if let Some(candidate) = self
+            .candidates
+            .iter_mut()
+            .find(|candidate| candidate.id == candidate_id)
+        {
+            candidate.health = CandidateHealth::Failed;
+            candidate.human_pass = false;
+            candidate
+                .reason
+                .push_str(&format!("; player rejected: {error}"));
+        }
+    }
+
+    fn launch_candidate(&mut self, chosen: Candidate, label: &str) -> Result<(), String> {
         let display = self
             .displays
             .iter()
@@ -1014,9 +2059,15 @@ impl App {
             .cloned()
             .or_else(|| layout::primary_display(&self.displays).cloned());
         let Some(display) = display else {
-            self.status = "No display is available for playback".into();
-            return;
+            let error = "No display is available for playback".to_owned();
+            self.status = error.clone();
+            return Err(error);
         };
+        if !resolver::is_safe_candidate_url(&chosen.url) {
+            let error = "Refusing to launch an unsafe stream URL".to_owned();
+            self.status = error.clone();
+            return Err(error);
+        }
         let requested = self.requested_rect(&display, self.active.len());
         let placed = layout::fit_to_display(requested, &display);
         let screen = self
@@ -1028,39 +2079,80 @@ impl App {
         request.player = chosen.player.clone();
         request.screen = Some(screen as i32);
         request.geometry = Some(playback::geometry_string(&placed));
-        match self.players.launch(request) {
-            Ok(launched) => {
-                let placement = if self.layout_mode == LayoutMode::Grid {
-                    None
-                } else {
-                    Some(self.place_launched(&launched, placed))
-                };
-                self.status = format!("Watching {} via {} — {}", label, chosen.id, chosen.reason);
-                self.active.insert(
-                    chosen.id.clone(),
-                    ActiveWindow {
-                        game_id: chosen.game_id.clone(),
-                        reason: chosen.reason.clone(),
-                        player: launched.player.clone(),
-                        launched,
-                    },
-                );
-                if self.layout_mode == LayoutMode::Grid {
-                    self.arrange_grid(&display.id);
-                } else if let Some(placement) = placement {
-                    self.upsert_layout_record(
-                        &chosen.id,
-                        &display.id,
-                        LayoutMode::PopOut,
-                        None,
-                        Some(placement.clone()),
-                    );
-                    let _ = layout::save_state(&self.layout_state);
-                    self.push_placement_status(&placement);
+        if let Some(entry) = self.registry.by_id(&chosen.source_id) {
+            let profile = self
+                .profiles
+                .iter()
+                .find(|profile| {
+                    entry
+                        .host()
+                        .is_some_and(|host| host.eq_ignore_ascii_case(&profile.host))
+                })
+                .cloned()
+                .unwrap_or_else(site_profile::SiteProfile::generic);
+            let session_header = SessionKey::from_url(&entry.id, &entry.url)
+                .ok()
+                .and_then(|key| {
+                    self.session_store
+                        .header(&key, self.clock.now())
+                        .ok()
+                        .flatten()
+                });
+            if resolver::is_allowed_fetch_url(&chosen.url, entry, &profile)
+                && let Ok(headers) =
+                    resolver::headers_for(entry, &profile, session_header.as_deref())
+            {
+                for header in headers {
+                    if header.name == resolver::AllowedHeader::Cookie {
+                        request.cookie_header = Some(header.value);
+                    } else {
+                        request
+                            .headers
+                            .push(format!("{}: {}", header.name.as_str(), header.value));
+                    }
                 }
             }
-            Err(error) => self.status = format!("Could not start playback: {error}"),
         }
+        let launched = match self.launcher.launch(request) {
+            Ok(launched) => launched,
+            Err(error) => {
+                self.status = format!("Could not start playback: {error}");
+                self.mark_candidate_failed(&chosen.id, &error);
+                return Err(error);
+            }
+        };
+        let placement = if self.layout_mode == LayoutMode::Grid {
+            None
+        } else {
+            Some(self.place_launched(&launched, placed))
+        };
+        self.status = format!(
+            "Watching {} via {} ({}) — {}",
+            label, chosen.id, launched.player, chosen.reason
+        );
+        self.active.insert(
+            chosen.id.clone(),
+            ActiveWindow {
+                game_id: chosen.game_id.clone(),
+                reason: chosen.reason.clone(),
+                player: launched.player.clone(),
+                launched,
+            },
+        );
+        if self.layout_mode == LayoutMode::Grid {
+            self.arrange_grid(&display.id);
+        } else if let Some(placement) = placement {
+            self.upsert_layout_record(
+                &chosen.id,
+                &display.id,
+                LayoutMode::PopOut,
+                None,
+                Some(placement.clone()),
+            );
+            let _ = layout::save_state(&self.layout_state);
+            self.push_placement_status(&placement);
+        }
+        Ok(())
     }
 
     fn requested_rect(&self, display: &Display, active_count: usize) -> Rect {
@@ -1170,7 +2262,7 @@ impl App {
     }
 
     fn stop_stream(&mut self, stream_id: &str) {
-        if let Err(error) = self.players.stop(stream_id) {
+        if let Err(error) = self.launcher.stop(stream_id) {
             self.status = format!("Could not stop {stream_id}: {error}");
             return;
         }
@@ -1319,6 +2411,12 @@ impl App {
             self.team_chip(ui, &game.away_team);
             self.team_chip(ui, &game.home_team);
         });
+        let assets = self.assets.clone();
+        ui.label(matchup_identity_text(
+            &game.away_team,
+            &game.home_team,
+            &assets,
+        ));
         let candidates: Vec<Candidate> = self
             .candidates
             .iter()
@@ -1332,16 +2430,34 @@ impl App {
             ui.label(detail_without_candidates_message());
             return;
         }
-        for candidate in candidates {
+        let mut choose_stream = self.choose_stream_mode;
+        ui.checkbox(&mut choose_stream, "Choose stream");
+        self.choose_stream_mode = choose_stream;
+        for candidate in &candidates {
             let label = candidate.label.clone();
             let reason = candidate.reason.clone();
             let id = candidate.id.clone();
             ui.horizontal(|ui| {
                 ui.label(format!("{label}: {reason}"));
                 if ui.button("Launch").clicked() {
-                    self.launch_candidate(candidate.clone(), &id);
+                    let _ = self.launch_candidate(candidate.clone(), &id);
                 }
             });
+            if self.choose_stream_mode {
+                let chosen = self.chosen_stream_id.as_deref() == Some(id.as_str());
+                if ui.radio(chosen, format!("Choose {label}")).clicked() {
+                    self.chosen_stream_id = Some(id.clone());
+                }
+            }
+        }
+        if self.choose_stream_mode && ui.button("Launch chosen").clicked() {
+            if let Some(id) = self.chosen_stream_id.clone()
+                && let Some(candidate) = candidates.iter().find(|candidate| candidate.id == id)
+            {
+                let _ = self.launch_candidate(candidate.clone(), &id);
+            } else {
+                self.status = "Choose a stream before launching".into();
+            }
         }
     }
 
@@ -1365,23 +2481,80 @@ impl App {
         self.texture_cache = texture_cache;
     }
 
+    fn ui_game_board(&mut self, ui: &mut egui::Ui) {
+        let assets = self.assets.clone();
+        let events = board_events(&self.games, &self.candidates, &assets, self.clock.now());
+        egui::ScrollArea::vertical()
+            .max_height(420.0)
+            .show(ui, |ui| {
+                for event in events {
+                    let state = self.warm_state(&event.event_key);
+                    ui.group(|ui| {
+                        ui.label(board_tile_label(&event, state));
+                        if state == WarmState::Failed {
+                            ui.colored_label(egui::Color32::RED, "Warm failed — open Diagnostics");
+                        }
+                        if ui.button(format!("Watch {}", event.label)).clicked() {
+                            self.board_click(&event);
+                        }
+                        if event.kind == EventKind::Game
+                            && let Some(game) = self
+                                .games
+                                .iter()
+                                .find(|game| game.game_id == event.event_id)
+                                .cloned()
+                        {
+                            let mut texture_cache = std::mem::take(&mut self.texture_cache);
+                            render_team_chip(ui, &assets, &mut texture_cache, &game.away_team);
+                            render_team_chip(ui, &assets, &mut texture_cache, &game.home_team);
+                            self.texture_cache = texture_cache;
+                        }
+                    });
+                }
+            });
+    }
+
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let session_status = self.session_status_text();
         let mut controls = SettingsControlState {
             source_path_input: self.source_path_input.clone(),
             lookahead_input: self.lookahead_input.clone(),
             view_mode: self.view_mode,
             assets_enabled: self.config.assets.enabled,
+            session: SessionPanelState {
+                aggregator_ids: self
+                    .registry
+                    .aggregators
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect(),
+                selected_id: self.selected_aggregator_id.clone(),
+                cookie_input: self.session_cookie_input.clone(),
+                input_visible: self.session_input_visible,
+                status: session_status.clone(),
+            },
             ..SettingsControlState::default()
         };
-        render_settings_controls(ui, &mut controls);
+        let chooser = Arc::clone(&self.source_chooser);
+        render_settings_controls_with(ui, &mut controls, chooser.as_ref());
         self.source_path_input = controls.source_path_input;
         self.lookahead_input = controls.lookahead_input;
         self.view_mode = controls.view_mode;
+        self.session_status = session_status;
+        self.selected_aggregator_id = controls.session.selected_id;
+        self.session_cookie_input = controls.session.cookie_input;
+        self.session_input_visible = controls.session.input_visible;
         if controls.clear_source {
             self.source_path_input.clear();
         }
-        if controls.save_source || controls.clear_source {
-            self.save_source_path();
+        if let Some(path) = controls.chosen_source {
+            self.choose_source_path(path);
+        } else if controls.choose_source || controls.clear_source {
+            if controls.choose_source && self.source_path_input.is_empty() {
+                self.status = "No source file was chosen".into();
+            } else {
+                self.save_source_path();
+            }
         }
         if controls.apply_lookahead {
             self.save_lookahead();
@@ -1395,12 +2568,32 @@ impl App {
         if controls.refresh_assets {
             self.refresh_assets();
         }
+        if controls.warm_now {
+            self.start_warm_pass(None, Some("Manual warm requested"));
+        }
+        if controls.solve_check {
+            self.solve_check();
+        }
+        if controls.solved_clicked {
+            self.i_solved_it();
+        }
+        if controls.save_session {
+            let cookie = self.session_cookie_input.clone();
+            self.import_session(&cookie);
+        }
+        if controls.delete_session {
+            self.delete_session();
+        }
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let now = self.clock.now();
         self.poll_refresh();
+        self.poll_warm();
+        self.check_auto_warm(now);
+        self.poll_pending_click();
         self.check_display_topology(frame);
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Games");
@@ -1478,6 +2671,7 @@ impl eframe::App for App {
                     ViewMode::List => self.ui_game_list(ui),
                     ViewMode::Detail => self.ui_game_detail(ui),
                     ViewMode::Grid => self.ui_game_grid(ui),
+                    ViewMode::Board => self.ui_game_board(ui),
                 }
             }
             ui.separator();
@@ -1572,17 +2766,24 @@ fn combine_warnings(config_warnings: &[String], loaded_warnings: Vec<String>) ->
     warnings
 }
 
-struct LoadedData {
-    games: Vec<schedule::Game>,
-    candidates: Vec<Candidate>,
-    redzone_available: bool,
-    warnings: Vec<String>,
-    snapshot: ScheduleSnapshot,
-    assets: TeamAssets,
+pub struct LoadedData {
+    pub games: Vec<schedule::Game>,
+    pub candidates: Vec<Candidate>,
+    pub redzone_available: bool,
+    pub warnings: Vec<String>,
+    pub snapshot: ScheduleSnapshot,
+    pub assets: TeamAssets,
 }
 
-async fn load_data(config: &Config) -> Result<LoadedData, String> {
-    let season = Utc::now().year() as u16;
+pub async fn load_data_with_services(
+    config: &Config,
+    runner: &dyn WarmDiscoveryRunner,
+    store: &SessionStore,
+    clock: &dyn Clock,
+    session_aggregator: Option<&str>,
+) -> Result<LoadedData, String> {
+    let now = clock.now();
+    let season = now.year() as u16;
     let http = ReqwestScheduleHttpClient::new(std::time::Duration::from_secs(
         config.schedule.timeout_seconds,
     ))
@@ -1597,46 +2798,10 @@ async fn load_data(config: &Config) -> Result<LoadedData, String> {
         .await
         .map_err(|error| error.to_string())?;
     let mut warnings = Vec::new();
-    let mut candidates = Vec::new();
-    if let Some(path) = &config.source.path {
-        if path.exists() {
-            let load =
-                source::load_file(path, &config.source).map_err(|error| error.to_string())?;
-            warnings.extend(load.warnings);
-            candidates.extend(load.candidates);
-        } else {
-            warnings.push(format!(
-                "no source file at {path:?}; create one with the presets command"
-            ));
-        }
-    } else {
-        warnings.push("no source file configured; create one to add candidates".into());
-    }
-    let presets: Vec<_> = discovery::built_in_presets()
-        .into_iter()
-        .filter(|preset| config.source.enabled_presets.contains(&preset.id))
-        .collect();
-    if !presets.is_empty() {
-        let http = ReqwestDiscoveryHttpClient::new(std::time::Duration::from_secs(
-            config.schedule.timeout_seconds,
-        ))
-        .map_err(|error| error.to_string())?;
-        let mut discovered = discovery::discover(
-            &presets,
-            &snapshot.games,
-            &http,
-            config.schedule.max_response_bytes,
-        )
-        .await;
-        discovery::health_check(
-            &mut discovered.candidates,
-            &http,
-            config.schedule.max_response_bytes,
-            &mut discovered.warnings,
-        )
-        .await;
-        warnings.extend(discovered.warnings);
-        candidates.extend(discovered.candidates);
+    if let Err(error) = stream_hub_core::research_targets::load_or_seed(&config::config_dir()) {
+        warnings.push(format!(
+            "research target config could not be seeded: {error}"
+        ));
     }
     let assets = if config.assets.enabled {
         let http = team_assets::ReqwestTeamAssetsHttpClient::new(std::time::Duration::from_secs(
@@ -1656,11 +2821,57 @@ async fn load_data(config: &Config) -> Result<LoadedData, String> {
             .push("team assets are disabled in Settings".to_owned());
         disabled
     };
+    let registry = AggregatorRegistry::load(&config::config_dir())
+        .unwrap_or_else(|_| AggregatorRegistry::seed());
+    let profiles = site_profile::built_in_profiles();
+    let config_fingerprint = registry.fingerprint();
+    let profile_fingerprint = site_profile::profiles_fingerprint(&profiles);
+    let request = WarmRequest {
+        registry: registry.clone(),
+        profiles,
+        games: snapshot.games.clone(),
+        assets: assets_with_aliases(&assets),
+        session_headers: session_headers_for(store, &registry, session_aggregator, now),
+        limits: DiscoveryLimits {
+            max_bytes: config.schedule.max_response_bytes,
+            ..DiscoveryLimits::default()
+        },
+        now,
+        timeout: Duration::from_secs(config.schedule.timeout_seconds),
+        config_fingerprint: config_fingerprint.clone(),
+        profile_fingerprint: profile_fingerprint.clone(),
+        cache_generation: warm_cache::generation(),
+    };
+    let outcome = runner.run(&request)?;
+    warnings.extend(outcome.warnings.clone());
+    if request.cache_generation != warm_cache::generation() {
+        warnings.push("warm pass superseded by a session change".to_owned());
+    } else {
+        let records = warm_records_from_outcome(&outcome, &request);
+        if let Err(error) = write_warm_records(records, now) {
+            warnings.push(format!("warm cache could not be written: {error}"));
+        }
+    }
+    let mut candidates = discovered_to_candidates(&outcome.discovered, &snapshot.games);
+    if let Some(path) = &config.source.path {
+        if path.exists() {
+            let load =
+                source::load_file(path, &config.source).map_err(|error| error.to_string())?;
+            warnings.extend(load.warnings);
+            candidates.extend(load.candidates);
+        } else {
+            warnings.push(format!(
+                "no source file at {path:?}; create one with the presets command"
+            ));
+        }
+    } else {
+        warnings.push("no source file configured; create one to add candidates".into());
+    }
     let reports = reports::load().map_err(|error| error.to_string())?;
     reports::apply_to_candidates(&reports, &mut candidates);
     let mut matched = source::match_candidates(candidates, &snapshot.games, &mut warnings);
     source::rank_candidates(&mut matched);
-    let redzone_available = redzone_control_available(&snapshot.games, &matched, Utc::now());
+    let redzone_available = redzone_control_available(&snapshot.games, &matched, now);
     Ok(LoadedData {
         games: snapshot.games.clone(),
         candidates: matched,

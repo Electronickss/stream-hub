@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "kind": "capture_fixture",
+  "site_id": "nflbite",
+  "target_id": "nflbite-home",
+  "url": "https://www.nflbite.is/teams/example-team-a-vs-example-team-b-live-stream/",
+  "capture": {
+    "method": "curl_static_html",
+    "page_role": "stage_two_event_page",
+    "first_party": true
+  },
+  "observed": {
+    "static_table": true,
+    "table_columns": [
+      "streamer",
+      "status",
+      "quality",
+      "lang",
+      "ads",
+      "coverage",
+      "support"
+    ],
+    "hidden_inputs": [
+      {
+        "name": "<redacted>",
+        "value": "<redacted>",
+        "paired_handler": "view(id)"
+      }
+    ],
+    "static_media_urls": [],
+    "manifest_extensions": [],
+    "candidate_kinds": [
+      "page"
+    ],
+    "auto_launch_eligible": false,
+    "challenge": false,
+    "special_headers": false,
+    "cookies": false
+  },
+  "redaction": {
+    "playable_stream_urls": "<redacted>",
+    "cookie_values": "<redacted>",
+    "tokens": "<redacted>",
+    "session_headers": "<redacted>"
+  }
+}

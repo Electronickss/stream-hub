@@ -5,25 +5,41 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
-use chrono::{Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
+use chrono_tz::America::Chicago;
 use chrono_tz::US::Pacific;
-use stream_hub_core::config::{
-    self, ConfigError, PlayerCommand, PlayerConfig, ScheduleConfig, SourceConfig, ViewMode,
+use stream_hub_core::aggregator::{
+    self, AggregatorError, AggregatorKind, AggregatorRegistry, UnsupportedReason,
 };
-use stream_hub_core::discovery::{self, DiscoveryHttpClient, DiscoveryHttpResponse};
+use stream_hub_core::config::{
+    self, Config, ConfigError, PlayerCommand, PlayerConfig, ScheduleConfig, SourceConfig, ViewMode,
+};
+use stream_hub_core::discovery::{
+    self, DiscoveryHttpClient, DiscoveryHttpResponse, FetchError, FetchHeader, FetchHeaderName,
+    FetchRequest, FetchResponse,
+};
 use stream_hub_core::layout::{
     self, Display, LayoutMode, LayoutRecord, LayoutState, PlacementStatus, Rect, WindowBackendKind,
 };
 use stream_hub_core::playback::{self, LaunchRequest, PlayerManager};
 use stream_hub_core::reports::{self, PresetTestReport, TestResult};
+use stream_hub_core::research_targets;
+use stream_hub_core::resolver::{
+    self, AllowedHeader, CandidateKind, ContractError, DiscoveredCandidate, DiscoveryLimits,
+    EventKind, LaunchContract, LaunchHeader, RankReason,
+};
 use stream_hub_core::schedule::{
     self, CacheState, NflScheduleProvider, ReqwestScheduleHttpClient, ScheduleError,
     ScheduleProvider,
 };
+use stream_hub_core::session::{self, SessionError, SessionKey, SessionStore};
+use stream_hub_core::site_profile::{self, SiteVerdict};
 use stream_hub_core::source::{self, CandidateHealth, STREAM_URL_SENTINEL};
 use stream_hub_core::team_assets::{
-    self, ReqwestTeamAssetsHttpClient, TeamAssetHttpResponse, TeamAssetsError, TeamAssetsHttpClient,
+    self, ReqwestTeamAssetsHttpClient, TeamAsset, TeamAssetHttpResponse, TeamAssets,
+    TeamAssetsError, TeamAssetsHttpClient,
 };
+use stream_hub_core::warm_cache::{self, CacheLimits, ClickAction, WarmRecord, WarmState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -2000,4 +2016,1290 @@ fn team_asset_rows_are_bounded() {
         }),
         "rows past the cap need an actionable warning: {warnings:?}"
     );
+}
+
+fn fetch_response(status: u16, body: &str, mime: &str) -> FetchResponse {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), mime.to_owned());
+    FetchResponse {
+        status,
+        body: body.as_bytes().to_vec(),
+        content_type: Some(mime.to_owned()),
+        headers,
+    }
+}
+
+fn sample_assets(now: DateTime<Utc>) -> TeamAssets {
+    let mut teams = BTreeMap::new();
+    teams.insert(
+        "SF".to_owned(),
+        TeamAsset {
+            abbreviation: "SF".to_owned(),
+            team_name: "San Francisco 49ers".to_owned(),
+            primary_color: None,
+            secondary_color: None,
+            logo: None,
+            wordmark: None,
+        },
+    );
+    teams.insert(
+        "NYG".to_owned(),
+        TeamAsset {
+            abbreviation: "NYG".to_owned(),
+            team_name: "New York Giants".to_owned(),
+            primary_color: None,
+            secondary_color: None,
+            logo: None,
+            wordmark: None,
+        },
+    );
+    TeamAssets {
+        teams,
+        fetched_at: now,
+        cache_state: CacheState::Fresh,
+        served_from_cache: false,
+        warnings: Vec::new(),
+    }
+}
+
+fn sample_discovered(
+    id: &str,
+    event_key: &str,
+    url: &str,
+    kind: CandidateKind,
+    health: CandidateHealth,
+    rank: u32,
+    order: usize,
+) -> DiscoveredCandidate {
+    DiscoveredCandidate {
+        id: id.to_owned(),
+        event_key: event_key.to_owned(),
+        event_kind: EventKind::Game,
+        aggregator_id: "nflbite-home".to_owned(),
+        aggregator_rank: rank,
+        url: url.to_owned(),
+        label: id.to_owned(),
+        kind,
+        order,
+        health,
+        human_pass: false,
+        headers: Vec::new(),
+        reason: format!("discovered from test {id}"),
+        discovered_at: None,
+    }
+}
+
+type ScriptResponses = Arc<Mutex<BTreeMap<String, VecDeque<Result<FetchResponse, String>>>>>;
+
+#[derive(Clone, Default)]
+struct ScriptClient {
+    responses: ScriptResponses,
+    get_calls: Arc<Mutex<Vec<FetchRequest>>>,
+    head_calls: Arc<Mutex<Vec<FetchRequest>>>,
+}
+
+impl ScriptClient {
+    fn push(&self, key: &str, value: Result<FetchResponse, String>) {
+        self.responses
+            .lock()
+            .unwrap()
+            .entry(key.to_owned())
+            .or_default()
+            .push_back(value);
+    }
+
+    fn get(&self, url: &str, status: u16, body: &str, mime: &str) {
+        self.push(
+            &format!("GET {url}"),
+            Ok(fetch_response(status, body, mime)),
+        );
+    }
+
+    fn head(&self, url: &str, status: u16, body: &str, mime: &str) {
+        self.push(
+            &format!("HEAD {url}"),
+            Ok(fetch_response(status, body, mime)),
+        );
+    }
+
+    fn fail(&self, key: &str, error: &str) {
+        self.push(key, Err(error.to_owned()));
+    }
+
+    fn calls(&self) -> Vec<FetchRequest> {
+        self.get_calls.lock().unwrap().clone()
+    }
+
+    fn heads(&self) -> Vec<FetchRequest> {
+        self.head_calls.lock().unwrap().clone()
+    }
+
+    fn pop(&self, key: &str) -> Result<FetchResponse, FetchError> {
+        let response = self
+            .responses
+            .lock()
+            .unwrap()
+            .get_mut(key)
+            .and_then(VecDeque::pop_front);
+        match response {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(error)) => Err(script_error(&error)),
+            None => Ok(fetch_response(200, "", "text/html")),
+        }
+    }
+}
+
+fn script_error(error: &str) -> FetchError {
+    match error {
+        "timeout" => FetchError::Timeout,
+        "redirect" => FetchError::TooManyRedirects,
+        "unsupported" => FetchError::Unsupported,
+        value if value.starts_with("status:") => FetchError::Status {
+            status: value.trim_start_matches("status:").parse().unwrap_or(500),
+        },
+        value => FetchError::Http(value.to_owned()),
+    }
+}
+
+fn request_key(method: &str, request: &FetchRequest) -> String {
+    if method == "GET" && request.header(FetchHeaderName::Range).is_some() {
+        format!("RANGE {}", request.url)
+    } else {
+        format!("{method} {}", request.url)
+    }
+}
+
+impl DiscoveryHttpClient for ScriptClient {
+    async fn get(
+        &self,
+        url: &str,
+        max_bytes: u64,
+    ) -> Result<DiscoveryHttpResponse, discovery::DiscoveryError> {
+        let request = FetchRequest::new(url).with_max_bytes(max_bytes);
+        let response = self.get_with(&request).await?;
+        Ok(DiscoveryHttpResponse {
+            status: response.status,
+            body: response.body,
+            content_type: response.content_type,
+        })
+    }
+
+    async fn get_with(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.get_calls.lock().unwrap().push(request.clone());
+        self.pop(&request_key("GET", request))
+    }
+
+    async fn head(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.head_calls.lock().unwrap().push(request.clone());
+        self.pop(&request_key("HEAD", request))
+    }
+}
+
+#[test]
+fn aggregator_registry_seed_matches_research_gate() {
+    let registry = AggregatorRegistry::seed();
+    assert_eq!(registry.version, aggregator::AGGREGATOR_SCHEMA_VERSION);
+    assert_eq!(registry.aggregators.len(), 5);
+    assert_eq!(registry.enabled().count(), 2);
+    let home = registry.by_id("nflbite-home").unwrap();
+    assert_eq!(home.rank, 1);
+    assert_eq!(home.kind, AggregatorKind::Games);
+    assert!(home.enabled);
+    let redzone = registry.by_id("nflbite-redzone").unwrap();
+    assert_eq!(redzone.rank, 2);
+    assert_eq!(redzone.kind, AggregatorKind::Redzone);
+    for id in ["sportsurge-live", "streameast-live", "tvsportslive-live"] {
+        let entry = registry.by_id(id).unwrap();
+        assert!(!entry.enabled);
+        assert!(entry.unsupported_reason.is_some());
+    }
+    assert_eq!(
+        registry
+            .by_id("sportsurge-live")
+            .unwrap()
+            .unsupported_reason,
+        Some(UnsupportedReason::CloudflareChallenge)
+    );
+    assert_eq!(
+        registry
+            .by_id("streameast-live")
+            .unwrap()
+            .unsupported_reason,
+        Some(UnsupportedReason::SsoRedirectLoop)
+    );
+    assert!(registry.fingerprint().len() == 16);
+    let body = serde_yaml::to_string(&registry).unwrap();
+    assert!(!body.contains(".m3u8"));
+    assert!(!body.contains(".mpd"));
+    assert!(body.contains("https://www.nflbite.is/"));
+}
+
+#[test]
+fn aggregator_registry_load_creates_config_and_rejects_unknown_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = AggregatorRegistry::load(temp.path()).unwrap();
+    assert!(aggregator::registry_path(temp.path()).exists());
+    assert_eq!(registry.aggregators.len(), 5);
+    fs::write(
+        aggregator::registry_path(temp.path()),
+        "version: 1\naggregators: []\n",
+    )
+    .unwrap();
+    let error = AggregatorRegistry::load(temp.path()).unwrap_err();
+    assert!(matches!(
+        error,
+        AggregatorError::UnsupportedVersion {
+            found: 1,
+            expected: 2
+        }
+    ));
+}
+
+#[test]
+fn legacy_presets_migrate_disabled_and_preserve_source_path() {
+    let _guard = ENV_LOCK.blocking_lock();
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let source_path = temp.path().join("legacy-source.yaml");
+    let mut config = Config::default();
+    config.source.path = Some(source_path.clone());
+    config.source.enabled_presets = vec!["sportsurge".into(), "nflbite".into()];
+    config::save(&config).unwrap();
+    let loaded = config::load().unwrap().0;
+    let warnings =
+        aggregator::migrate_legacy_presets(temp.path(), &loaded, &discovery::built_in_presets())
+            .unwrap();
+    assert_eq!(warnings.len(), 2);
+    let body = fs::read_to_string(aggregator::legacy_presets_path(temp.path())).unwrap();
+    assert!(body.contains("legacy presets are deprecated and disabled"));
+    let file: aggregator::LegacyPresetFile = serde_json::from_str(&body).unwrap();
+    assert_eq!(file.presets.len(), 2);
+    assert!(file.presets.iter().all(|preset| !preset.enabled));
+    assert_eq!(config::load().unwrap().0.source.path, Some(source_path));
+    clear_data_root();
+}
+
+#[test]
+fn config_change_invalidates_warm_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 12, 0, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let candidate = sample_discovered(
+        "kc-bal",
+        "nfl:2024:REG:1:kc-bal",
+        "https://example.invalid/live.m3u8",
+        CandidateKind::Manifest,
+        CandidateHealth::Ok,
+        1,
+        0,
+    );
+    let record = warm_cache::record_from_candidates(
+        "nfl:2024:REG:1:kc-bal".to_owned(),
+        EventKind::Game,
+        vec![candidate],
+        3,
+        Some(now),
+        now,
+        "config-a",
+        "profile-a",
+    );
+    warm_cache::write(temp.path(), vec![record], now, &CacheLimits::default()).unwrap();
+    let path = warm_cache::cache_path(temp.path(), now);
+    assert!(path.exists());
+    let mut warnings = Vec::new();
+    let fresh = warm_cache::load(temp.path(), now, "config-a", "profile-a", &mut warnings);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].warm_state, WarmState::Fresh);
+    assert!(warnings.is_empty());
+    let stale = warm_cache::load(temp.path(), now, "config-b", "profile-a", &mut warnings);
+    assert_eq!(stale[0].warm_state, WarmState::Stale);
+    let generation = warm_cache::generation();
+    warm_cache::invalidate(temp.path()).unwrap();
+    assert!(!path.exists());
+    assert_eq!(warm_cache::generation(), generation + 1);
+    assert!(!path.with_extension("tmp").exists());
+    let mut profiles = site_profile::built_in_profiles();
+    let before = site_profile::profiles_fingerprint(&profiles);
+    profiles[0].max_discoveries += 1;
+    assert_ne!(site_profile::profiles_fingerprint(&profiles), before);
+}
+
+#[test]
+fn cookie_header_validation_and_scoped_keys() {
+    let valid = session::parse_cookie_header("sid=abc123; theme=dark").unwrap();
+    assert_eq!(valid, "sid=abc123; theme=dark");
+    let fetch = FetchHeader::new(FetchHeaderName::Cookie, &valid).unwrap();
+    assert_eq!(fetch.value, "sid=abc123; theme=dark");
+    assert!(matches!(
+        FetchHeader::new(FetchHeaderName::Cookie, "sid=abc\r\nX: bad"),
+        Err(FetchError::InvalidHeaderValue(_))
+    ));
+    assert!(matches!(
+        FetchHeader::new(
+            FetchHeaderName::Referer,
+            "https://example.invalid/?a=1; b=2"
+        ),
+        Err(FetchError::InvalidHeaderValue(_))
+    ));
+    let oversized = format!("sid={}", "a".repeat(9 * 1024));
+    assert!(matches!(
+        session::parse_cookie_header(&oversized),
+        Err(SessionError::CookieTooLarge { .. })
+    ));
+    for malformed in ["", "abc", "sid=a b", "sid=$(rm)"] {
+        assert!(matches!(
+            session::parse_cookie_header(malformed),
+            Err(SessionError::MalformedCookie)
+        ));
+    }
+    let home = SessionKey::from_url("nflbite-home", "https://WWW.NFLBITE.IS./watch/").unwrap();
+    let redzone =
+        SessionKey::from_url("nflbite-redzone", "https://www.nflbite.is/redzone/").unwrap();
+    assert_eq!(home.host, "www.nflbite.is");
+    assert_ne!(home.account(), redzone.account());
+    assert!(matches!(
+        SessionKey::from_url("nflbite", "ftp://example.invalid/"),
+        Err(SessionError::InvalidHost(_))
+    ));
+}
+
+#[test]
+fn research_targets_seed_is_written_and_validated() {
+    let temp = tempfile::tempdir().unwrap();
+    let seeded = research_targets::load_or_seed(temp.path()).unwrap();
+    let path = research_targets::research_targets_path(temp.path());
+    assert_eq!(path, temp.path().join("config/v2/research-targets.yaml"));
+    assert!(path.exists());
+    assert_eq!(seeded.targets.len(), 5);
+    assert_eq!(research_targets::load_or_seed(temp.path()).unwrap(), seeded);
+    let mut invalid = seeded.clone();
+    invalid.version = 1;
+    assert!(matches!(
+        research_targets::save(temp.path(), &invalid),
+        Err(research_targets::ResearchTargetsError::UnsupportedVersion { .. })
+    ));
+}
+
+#[test]
+fn session_store_round_trip_delete_and_expiry_is_non_secret() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SessionStore::memory(temp.path());
+    assert!(store.status().available);
+    let key = SessionKey::from_url("nflbite-home", "https://www.nflbite.is/").unwrap();
+    let now = Utc::now();
+    let metadata = store.store(&key, "sid=abc123", now).unwrap();
+    assert_eq!(metadata.schema_version, session::SESSION_SCHEMA);
+    assert_eq!(metadata.expires_at, now + session::SESSION_TTL);
+    assert_eq!(
+        store.header(&key, now).unwrap().as_deref(),
+        Some("sid=abc123")
+    );
+    let path = store.metadata_path(&key);
+    assert!(path.to_string_lossy().ends_with("nflbite-home.json"));
+    let body = fs::read_to_string(&path).unwrap();
+    assert!(!body.contains("sid=abc123"));
+    assert!(
+        store
+            .header(&key, now + session::SESSION_TTL)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!path.exists());
+    store.store(&key, "sid=abc123", now).unwrap();
+    store.delete(&key).unwrap();
+    assert!(store.header(&key, now).unwrap().is_none());
+    assert!(session::diagnostic(&key, 9, "stored").contains("host=www.nflbite.is"));
+}
+
+#[test]
+fn keyring_unavailable_status_is_actionable() {
+    let status = session::SessionStatus::unavailable("no keyring backend");
+    assert!(!status.available);
+    assert!(status.message().contains("unavailable on this platform"));
+    assert!(status.message().contains("no keyring backend"));
+}
+
+#[test]
+fn site_profiles_are_data_only_and_researched() {
+    let profiles = site_profile::built_in_profiles();
+    assert_eq!(profiles.len(), 4);
+    let supported = site_profile::find_profile("https://www.nflbite.is/").unwrap();
+    assert_eq!(supported.verdict, SiteVerdict::Supported);
+    assert!(supported.one_follow);
+    assert!(supported.accepts_mime("application/vnd.apple.mpegurl; charset=utf-8"));
+    assert!(supported.accepts_mime("video/mp4"));
+    assert!(!supported.accepts_mime("application/pdf"));
+    assert!(supported.matches_path("/watch/kc-bal", site_profile::ProfilePathField::Stream));
+    for host in ["v2.sportsurge.net", "v2.streameast.ga", "tvsportslive.fr"] {
+        let profile = site_profile::find_profile(&format!("https://{host}/")).unwrap();
+        assert_eq!(
+            profile.verdict,
+            SiteVerdict::Unsupported {
+                reason: profile.unsupported_reason().unwrap()
+            }
+        );
+        assert!(!profile.is_supported());
+    }
+    let generic = site_profile::profile_for("https://unknown.example.invalid/");
+    assert_eq!(generic.host, "*");
+    assert!(generic.is_supported());
+    assert_eq!(
+        site_profile::canonical_host("https://WWW.NFLBITE.IS./"),
+        Some("www.nflbite.is".into())
+    );
+    assert!(!source::contains_real_stream_url(
+        &serde_json::to_string(&profiles).unwrap()
+    ));
+}
+
+#[test]
+fn canonicalization_strips_tracking_and_preserves_dom_order() {
+    let url = resolver::canonicalize_url(
+        "NFL-Chiefs/?a=1&utm_source=newsletter&fbclid=xyz&b=two#top",
+        "https://WWW.NFLBITE.IS/base/",
+    )
+    .unwrap();
+    assert_eq!(url, "https://www.nflbite.is/base/NFL-Chiefs/?a=1&b=two");
+    assert_eq!(
+        resolver::canonicalize_url("javascript:alert(1)", "https://www.nflbite.is/"),
+        None
+    );
+    assert_eq!(resolver::normalize_label("KC  vs//BAL!"), "kc vs bal");
+    assert!(source::is_allowed_url(
+        "https://example.invalid/stream.m3u8"
+    ));
+    assert!(!source::is_allowed_url("ftp://example.invalid/stream.m3u8"));
+}
+
+#[test]
+fn stage_one_extraction_maps_games_redzone_and_rejects_links() {
+    let games = sample_games();
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 13, 30, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let assets = sample_assets(now);
+    let registry = AggregatorRegistry::seed();
+    let home = registry.by_id("nflbite-home").unwrap();
+    let redzone = registry.by_id("nflbite-redzone").unwrap();
+    let profile = site_profile::profile_for(&home.url);
+    let html = fs::read_to_string(fixture("nflbite-stage-one.html")).unwrap();
+    let links = resolver::extract_stage_one(
+        &html,
+        &home.url,
+        home,
+        &profile,
+        &games,
+        now,
+        Some(&assets),
+        40,
+    );
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].event_key, resolver::event_key_for_game(&games[0]));
+    assert_eq!(links[0].event_kind, EventKind::Game);
+    assert_eq!(links[1].event_key, resolver::event_key_for_game(&games[1]));
+    assert_eq!(links[0].order, 0);
+    assert_eq!(links[1].order, 1);
+    assert!(links.iter().all(|link| !link.url.contains("utm_")));
+    assert!(links.iter().all(|link| !link.url.contains("twitter")));
+    assert!(links.iter().all(|link| !link.url.contains("login")));
+    assert!(links.iter().all(|link| !link.url.contains("donate")));
+    let redzone_links = resolver::extract_stage_one(
+        &html,
+        &redzone.url,
+        redzone,
+        &profile,
+        &games,
+        now,
+        Some(&assets),
+        40,
+    );
+    assert_eq!(redzone_links.len(), 1);
+    assert_eq!(
+        redzone_links[0].event_key,
+        resolver::redzone_event_key(&games[0])
+    );
+    assert_eq!(redzone_links[0].event_kind, EventKind::Redzone);
+}
+
+#[test]
+fn stage_one_rejects_off_host_and_private_fetch_targets() {
+    let games = sample_games();
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 13, 30, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let assets = sample_assets(now);
+    let home = AggregatorRegistry::seed()
+        .by_id("nflbite-home")
+        .unwrap()
+        .clone();
+    let profile = site_profile::profile_for(&home.url);
+    let html = r#"
+        <a href="https://other.example.invalid/nfl-chiefs-browns/">KC vs BAL Watch</a>
+        <a href="http://127.0.0.1/nfl-49ers-giants/">SF vs NYG Watch</a>
+        <a href="/nfl-chiefs-browns/">KC vs BAL Watch</a>
+    "#;
+    let links = resolver::extract_stage_one(
+        html,
+        &home.url,
+        &home,
+        &profile,
+        &games,
+        now,
+        Some(&assets),
+        40,
+    );
+    assert_eq!(links.len(), 1);
+    assert!(links[0].url.starts_with("https://www.nflbite.is/"));
+}
+
+#[test]
+fn stage_two_rejects_private_stream_targets() {
+    let home = AggregatorRegistry::seed()
+        .by_id("nflbite-home")
+        .unwrap()
+        .clone();
+    let profile = site_profile::profile_for(&home.url);
+    let link = resolver::StageOneLink {
+        url: home.url.clone(),
+        label: "Chiefs vs Browns".to_owned(),
+        order: 0,
+        event_key: "event".to_owned(),
+        event_kind: EventKind::Game,
+        fallback_key: None,
+    };
+    let html = r#"
+        <a href="http://127.0.0.1/stream.m3u8">Private Watch</a>
+        <a href="https://cdn.example.invalid/stream.m3u8">Public Watch</a>
+    "#;
+    let candidates =
+        resolver::extract_stage_two(html, &home.url, &link, &home, &profile, Utc::now(), 12);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].url, "https://cdn.example.invalid/stream.m3u8");
+}
+
+#[test]
+fn candidate_headers_are_scoped_to_first_party_targets() {
+    let home = AggregatorRegistry::seed()
+        .by_id("nflbite-home")
+        .unwrap()
+        .clone();
+    let profile = site_profile::profile_for(&home.url);
+    let headers = vec![
+        LaunchHeader::new(AllowedHeader::Cookie, "sid=abc123").unwrap(),
+        LaunchHeader::new(AllowedHeader::UserAgent, "stream-hub").unwrap(),
+    ];
+    let first_party = resolver::headers_for_target(
+        "https://www.nflbite.is/embed/player/",
+        &home,
+        &profile,
+        &headers,
+    );
+    assert_eq!(first_party.len(), 2);
+    let off_host = resolver::headers_for_target(
+        "https://cdn.example.invalid/stream.m3u8",
+        &home,
+        &profile,
+        &headers,
+    );
+    assert_eq!(off_host.len(), 1);
+    assert_eq!(off_host[0].name, AllowedHeader::UserAgent);
+    assert!(!discovery::is_public_http_url(
+        "http://169.254.169.254/latest/meta-data/"
+    ));
+}
+
+#[tokio::test]
+async fn stage_two_extracts_manifests_pages_and_follows_one_embed() {
+    let games = sample_games();
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 13, 30, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let assets = sample_assets(now);
+    let registry = AggregatorRegistry::seed();
+    let home = registry.by_id("nflbite-home").unwrap();
+    let profile = site_profile::profile_for(&home.url);
+    let stage_one_html = fs::read_to_string(fixture("nflbite-stage-one.html")).unwrap();
+    let links = resolver::extract_stage_one(
+        &stage_one_html,
+        &home.url,
+        home,
+        &profile,
+        &games,
+        now,
+        Some(&assets),
+        40,
+    );
+    let page_html = fs::read_to_string(fixture("nflbite-stage-two.html")).unwrap();
+    let mut candidates = resolver::extract_stage_two(
+        &page_html,
+        &links[0].url,
+        &links[0],
+        home,
+        &profile,
+        now,
+        12,
+    );
+    assert_eq!(candidates.len(), 5);
+    assert_eq!(
+        candidates
+            .iter()
+            .filter(|candidate| candidate.kind == CandidateKind::Manifest)
+            .count(),
+        2
+    );
+    assert_eq!(
+        candidates
+            .iter()
+            .filter(|candidate| candidate.kind == CandidateKind::Embed)
+            .count(),
+        1
+    );
+    assert_eq!(
+        candidates
+            .iter()
+            .filter(|candidate| candidate.kind == CandidateKind::Page)
+            .count(),
+        2
+    );
+    let deduped = resolver::dedupe_candidates(candidates.clone());
+    assert_eq!(deduped.len(), 4);
+    let client = ScriptClient::default();
+    let embed = candidates
+        .iter()
+        .find(|candidate| candidate.kind == CandidateKind::Embed)
+        .unwrap();
+    client.get(
+        &embed.url,
+        200,
+        &fs::read_to_string(fixture("nflbite-embed.html")).unwrap(),
+        "text/html",
+    );
+    let limits = DiscoveryLimits {
+        retry_delay: StdDuration::ZERO,
+        ..DiscoveryLimits::default()
+    };
+    resolver::follow_embeds(&client, &mut candidates, &[], home, &profile, &limits, now).await;
+    let resolved = candidates
+        .iter()
+        .find(|candidate| candidate.reason.contains("one embed follow"))
+        .unwrap();
+    assert_eq!(resolved.kind, CandidateKind::Manifest);
+    assert!(resolved.url.ends_with("kc-bal.m3u8"));
+    assert_eq!(client.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn bounded_fetch_retries_timeouts_and_5xx_only() {
+    let client = ScriptClient::default();
+    let limits = DiscoveryLimits {
+        retry_delay: StdDuration::ZERO,
+        ..DiscoveryLimits::default()
+    };
+    let url = "https://example.invalid/retry";
+    client.fail(&format!("GET {url}"), "timeout");
+    client.get(url, 200, "ok", "text/html");
+    let response = resolver::bounded_fetch(&client, &FetchRequest::new(url), &limits)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(client.calls().len(), 2);
+    let url_5xx = "https://example.invalid/5xx";
+    client.fail(&format!("GET {url_5xx}"), "status:503");
+    client.get(url_5xx, 200, "ok", "text/html");
+    resolver::bounded_fetch(&client, &FetchRequest::new(url_5xx), &limits)
+        .await
+        .unwrap();
+    assert_eq!(client.calls().len(), 4);
+    let url_4xx = "https://example.invalid/4xx";
+    client.fail(&format!("GET {url_4xx}"), "status:404");
+    let error = resolver::bounded_fetch(&client, &FetchRequest::new(url_4xx), &limits)
+        .await
+        .unwrap_err();
+    assert_eq!(error, FetchError::Status { status: 404 });
+    assert_eq!(client.calls().len(), 5);
+    let url_redirect = "https://example.invalid/redirect";
+    client.fail(&format!("GET {url_redirect}"), "redirect");
+    let error = resolver::bounded_fetch(&client, &FetchRequest::new(url_redirect), &limits)
+        .await
+        .unwrap_err();
+    assert_eq!(error, FetchError::TooManyRedirects);
+    assert_eq!(client.calls().len(), 6);
+}
+
+#[tokio::test]
+async fn health_probe_head_then_range_get_and_mime() {
+    let client = ScriptClient::default();
+    let limits = DiscoveryLimits::default();
+    let url = "https://example.invalid/live/kc-bal.m3u8";
+    client.head(url, 405, "", "text/html");
+    client.push(
+        &format!("RANGE {url}"),
+        Ok(fetch_response(
+            200,
+            "#EXTM3U\n",
+            "application/vnd.apple.mpegurl",
+        )),
+    );
+    let mut candidate = sample_discovered(
+        "manifest",
+        "nfl:2024:REG:1:kc-bal",
+        url,
+        CandidateKind::Manifest,
+        CandidateHealth::Unknown,
+        1,
+        0,
+    );
+    let mut warnings = Vec::new();
+    resolver::probe_health(
+        std::slice::from_mut(&mut candidate),
+        &client,
+        &limits,
+        &mut warnings,
+    )
+    .await;
+    assert_eq!(candidate.health, CandidateHealth::Ok);
+    assert!(warnings.is_empty());
+    assert_eq!(client.heads().len(), 1);
+    assert_eq!(
+        client
+            .calls()
+            .iter()
+            .filter(|request| request.header(FetchHeaderName::Range).is_some())
+            .count(),
+        1
+    );
+    let challenge_url = "https://example.invalid/challenge";
+    client.head(challenge_url, 200, "cf-challenge", "text/html");
+    client.push(
+        &format!("RANGE {challenge_url}"),
+        Ok(fetch_response(200, "cf-challenge", "text/html")),
+    );
+    let mut blocked = sample_discovered(
+        "blocked",
+        "nfl:2024:REG:1:kc-bal",
+        challenge_url,
+        CandidateKind::Page,
+        CandidateHealth::Unknown,
+        1,
+        0,
+    );
+    resolver::probe_health(
+        std::slice::from_mut(&mut blocked),
+        &client,
+        &limits,
+        &mut warnings,
+    )
+    .await;
+    assert_eq!(blocked.health, CandidateHealth::Failed);
+    assert!(warnings.iter().any(|warning| warning.contains("blocked")));
+    assert!(resolver::accepted_content_type(Some("video/mp4")));
+    assert!(!resolver::accepted_content_type(None));
+}
+
+#[tokio::test]
+async fn health_probe_is_capped_at_forty_candidates() {
+    let client = ScriptClient::default();
+    let candidates: Vec<DiscoveredCandidate> = (0..45)
+        .map(|index| {
+            sample_discovered(
+                &format!("candidate-{index}"),
+                "nfl:2024:REG:1:kc-bal",
+                &format!("https://example.invalid/live/{index}.m3u8"),
+                CandidateKind::Manifest,
+                CandidateHealth::Unknown,
+                1,
+                index,
+            )
+        })
+        .collect();
+    let mut candidates = candidates;
+    let mut warnings = Vec::new();
+    resolver::probe_health(
+        &mut candidates,
+        &client,
+        &DiscoveryLimits::default(),
+        &mut warnings,
+    )
+    .await;
+    assert_eq!(
+        candidates
+            .iter()
+            .filter(|candidate| candidate.health == CandidateHealth::Ok)
+            .count(),
+        40
+    );
+    assert_eq!(
+        candidates
+            .iter()
+            .filter(|candidate| candidate.health == CandidateHealth::Unknown)
+            .count(),
+        5
+    );
+    assert_eq!(client.heads().len(), 40);
+}
+
+#[tokio::test]
+async fn discovery_pass_is_bounded_and_ranked() {
+    let games = sample_games();
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 13, 30, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let assets = sample_assets(now);
+    let home = AggregatorRegistry::seed()
+        .by_id("nflbite-home")
+        .unwrap()
+        .clone();
+    let registry = AggregatorRegistry {
+        aggregators: vec![home.clone()],
+        ..AggregatorRegistry::default()
+    };
+    let client = ScriptClient::default();
+    let stage_one_html = fs::read_to_string(fixture("nflbite-stage-one.html")).unwrap();
+    let stage_two_html = fs::read_to_string(fixture("nflbite-stage-two.html")).unwrap();
+    let embed_html = fs::read_to_string(fixture("nflbite-embed.html")).unwrap();
+    client.get(&home.url, 200, &stage_one_html, "text/html");
+    for url in [
+        "https://www.nflbite.is/nfl-chiefs-browns/",
+        "https://www.nflbite.is/nfl-49ers-giants",
+    ] {
+        client.get(url, 200, &stage_two_html, "text/html");
+    }
+    client.get(
+        "https://www.nflbite.is/embed/player/?game=kc-bal",
+        200,
+        &embed_html,
+        "text/html",
+    );
+    let limits = DiscoveryLimits {
+        retry_delay: StdDuration::ZERO,
+        ..DiscoveryLimits::default()
+    };
+    let output = resolver::discover_with_session(
+        &registry,
+        &site_profile::built_in_profiles(),
+        &games,
+        &client,
+        &limits,
+        now,
+        &BTreeMap::new(),
+        Some(&assets),
+    )
+    .await;
+    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
+    assert_eq!(output.pages_fetched, 3);
+    assert!(!output.candidates.is_empty());
+    assert!(
+        output
+            .candidates
+            .iter()
+            .all(|candidate| source::is_allowed_url(&candidate.url))
+    );
+    assert!(output.candidates.windows(2).all(|pair| {
+        resolver::rank_reason_between(&pair[0], &pair[1]) != RankReason::Health
+            || pair[0].health == CandidateHealth::Ok
+    }));
+    let mut skipped_entry = AggregatorRegistry::seed()
+        .by_id("sportsurge-live")
+        .unwrap()
+        .clone();
+    skipped_entry.enabled = true;
+    let skipped = AggregatorRegistry {
+        version: 2,
+        aggregators: vec![skipped_entry],
+    };
+    let skipped_output = resolver::discover_with_session(
+        &skipped,
+        &site_profile::built_in_profiles(),
+        &games,
+        &client,
+        &limits,
+        now,
+        &BTreeMap::new(),
+        Some(&assets),
+    )
+    .await;
+    assert!(skipped_output.candidates.is_empty());
+    assert!(
+        skipped_output
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("manual check"))
+    );
+}
+
+#[test]
+fn launch_contract_headers_allowlist_no_shell_interpolation() {
+    let mut candidate = sample_discovered(
+        "manifest",
+        "nfl:2024:REG:1:kc-bal",
+        "https://example.invalid/live/kc-bal.m3u8",
+        CandidateKind::Manifest,
+        CandidateHealth::Ok,
+        1,
+        0,
+    );
+    candidate
+        .headers
+        .push(LaunchHeader::new(AllowedHeader::Referer, "https://www.nflbite.is/").unwrap());
+    let contract = LaunchContract::from_candidate(&candidate, Some("sid=abc123")).unwrap();
+    assert_eq!(
+        contract.header_fields(),
+        vec![
+            "Referer: https://www.nflbite.is/".to_owned(),
+            "Cookie: sid=abc123".to_owned()
+        ]
+    );
+    let argument = contract.mpv_header_arg().unwrap();
+    assert!(argument.contains("Referer: https://www.nflbite.is/"));
+    assert!(!argument.contains("Cookie:"));
+    assert!(!argument.contains("$("));
+    let request = contract.launch_request();
+    assert_eq!(request.headers, contract.public_header_fields());
+    assert_eq!(request.cookie_header.as_deref(), Some("sid=abc123"));
+    let command = PlayerCommand::new("mpv", ["{url}"]);
+    let built = resolver::build_player_command("mpv", &command, "/tmp/socket", &contract);
+    let args: Vec<String> = built
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(args.len(), 3);
+    assert_eq!(args[0], "https://example.invalid/live/kc-bal.m3u8");
+    assert_eq!(args[1], "--input-ipc-server=/tmp/socket");
+    assert!(args[2].starts_with("--http-header-fields="));
+    assert!(matches!(
+        LaunchHeader::new(AllowedHeader::Referer, "$(id)"),
+        Err(ContractError::UnsafeHeaderValue(_))
+    ));
+    candidate.kind = CandidateKind::Page;
+    assert!(matches!(
+        LaunchContract::from_candidate(&candidate, None),
+        Err(ContractError::NotLaunchReady(_))
+    ));
+}
+
+#[test]
+fn discovered_ranking_prefers_health_then_rank_then_dom_order() {
+    let key = "nfl:2024:REG:1:kc-bal";
+    let mut candidates = vec![
+        sample_discovered(
+            "ok-rank2",
+            key,
+            "https://example.invalid/a.m3u8",
+            CandidateKind::Manifest,
+            CandidateHealth::Ok,
+            2,
+            0,
+        ),
+        sample_discovered(
+            "unknown-rank1",
+            key,
+            "https://example.invalid/b.m3u8",
+            CandidateKind::Manifest,
+            CandidateHealth::Unknown,
+            1,
+            0,
+        ),
+        sample_discovered(
+            "failed-rank1",
+            key,
+            "https://example.invalid/c.m3u8",
+            CandidateKind::Manifest,
+            CandidateHealth::Failed,
+            1,
+            0,
+        ),
+        sample_discovered(
+            "ok-rank1",
+            key,
+            "https://example.invalid/d.m3u8",
+            CandidateKind::Manifest,
+            CandidateHealth::Ok,
+            1,
+            1,
+        ),
+    ];
+    candidates[1].human_pass = true;
+    resolver::rank_discovered(&mut candidates);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ok-rank1", "ok-rank2", "unknown-rank1", "failed-rank1"]
+    );
+    assert_eq!(
+        resolver::rank_reason_between(&candidates[0], &candidates[1]),
+        RankReason::AggregatorRank
+    );
+    assert_eq!(
+        resolver::rank_reason_between(&candidates[2], &candidates[3]),
+        RankReason::Health
+    );
+}
+
+fn warm_record(
+    id: &str,
+    state: WarmState,
+    generated_at: DateTime<Utc>,
+    candidate_count: usize,
+) -> WarmRecord {
+    let candidates = (0..candidate_count)
+        .map(|index| {
+            sample_discovered(
+                &format!("{id}-{index}"),
+                "nfl:2024:REG:1:kc-bal",
+                &format!("https://example.invalid/{id}/{index}.m3u8"),
+                CandidateKind::Manifest,
+                CandidateHealth::Ok,
+                1,
+                index,
+            )
+        })
+        .collect();
+    let mut record = warm_cache::record_from_candidates(
+        format!("nfl:2024:REG:1:{id}"),
+        EventKind::Game,
+        candidates,
+        1,
+        None,
+        generated_at,
+        "config",
+        "profile",
+    );
+    record.warm_state = state;
+    record.generated_at = generated_at;
+    record
+}
+
+#[test]
+fn warm_cache_expiry_rules_and_click_actions() {
+    let generated = Utc::now();
+    let kickoff = generated + StdDuration::from_secs(15 * 60);
+    assert_eq!(
+        warm_cache::expiry_for(generated, Some(kickoff)),
+        kickoff + warm_cache::KICKOFF_FRESH_WINDOW
+    );
+    assert_eq!(
+        warm_cache::expiry_for(generated, None),
+        generated + warm_cache::NO_KICKOFF_FRESH_WINDOW
+    );
+    assert_eq!(
+        warm_cache::click_action(WarmState::Fresh),
+        ClickAction::Launch
+    );
+    assert_eq!(
+        warm_cache::click_action(WarmState::Stale),
+        ClickAction::LaunchAndRefresh
+    );
+    assert_eq!(
+        warm_cache::click_action(WarmState::Warming),
+        ClickAction::WaitForWarm {
+            seconds: warm_cache::WARM_WAIT_SECONDS
+        }
+    );
+    assert_eq!(
+        warm_cache::click_action(WarmState::Missing),
+        ClickAction::StartWarmAndWait {
+            seconds: warm_cache::WARM_WAIT_SECONDS
+        }
+    );
+    assert_eq!(warm_cache::WARM_TIMEZONE, "America/Chicago");
+}
+
+#[test]
+fn warm_cache_caps_drop_failed_then_stale_then_old_fresh() {
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 13, 0, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let old = now - StdDuration::from_secs(2 * 24 * 60 * 60);
+    let limits = CacheLimits {
+        max_candidates_per_day: 3,
+        ..CacheLimits::default()
+    };
+    let records = vec![
+        warm_record("failed", WarmState::Failed, old, 2),
+        warm_record("stale", WarmState::Stale, old, 2),
+        warm_record("old-fresh", WarmState::Fresh, old, 2),
+        warm_record("today", WarmState::Fresh, now, 1),
+    ];
+    let (kept, warnings) = warm_cache::apply_caps(records, now, &limits);
+    let total: usize = kept.iter().map(|record| record.candidates.len()).sum();
+    assert_eq!(total, 3);
+    assert!(
+        kept.iter()
+            .any(|record| record.event_key.ends_with("old-fresh"))
+    );
+    assert!(
+        kept.iter()
+            .any(|record| record.event_key.ends_with("today"))
+    );
+    assert!(
+        kept.iter()
+            .filter(|record| record.event_key.ends_with("failed")
+                || record.event_key.ends_with("stale"))
+            .all(|record| record.candidates.is_empty())
+    );
+    assert!(warnings.iter().any(|warning| warning.contains("trimmed")));
+}
+
+#[test]
+fn warm_cache_write_replaces_duplicates_and_removes_old_days() {
+    let temp = tempfile::tempdir().unwrap();
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 12, 1, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let earlier = now - StdDuration::from_secs(60);
+    let old_day = now - StdDuration::from_secs(24 * 60 * 60);
+    let old_path = warm_cache::cache_path(temp.path(), old_day);
+    warm_cache::write(
+        temp.path(),
+        vec![warm_record("replay", WarmState::Fresh, old_day, 1)],
+        old_day,
+        &CacheLimits::default(),
+    )
+    .unwrap();
+    assert!(old_path.exists());
+    warm_cache::write(
+        temp.path(),
+        vec![warm_record("replay", WarmState::Fresh, earlier, 2)],
+        earlier,
+        &CacheLimits::default(),
+    )
+    .unwrap();
+    warm_cache::write(
+        temp.path(),
+        vec![warm_record("replay", WarmState::Fresh, now, 3)],
+        now,
+        &CacheLimits::default(),
+    )
+    .unwrap();
+    assert!(!old_path.exists());
+    let mut warnings = Vec::new();
+    let loaded = warm_cache::load(temp.path(), now, "config", "profile", &mut warnings);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].generated_at, now);
+    assert_eq!(loaded[0].candidates.len(), 3);
+}
+
+#[test]
+fn warm_cache_protects_today_fresh_before_northern_one() {
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 12, 0, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let earlier = now - StdDuration::from_secs(10 * 60);
+    let limits = CacheLimits {
+        max_candidates_per_day: 1,
+        ..CacheLimits::default()
+    };
+    let records = vec![
+        warm_record("first", WarmState::Fresh, earlier, 1),
+        warm_record("second", WarmState::Fresh, now, 1),
+    ];
+    let (kept, _) = warm_cache::apply_caps(records, now, &limits);
+    assert_eq!(
+        kept.iter()
+            .map(|record| record.candidates.len())
+            .sum::<usize>(),
+        2
+    );
+    let after_one = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 13, 30, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let records = vec![
+        warm_record("first", WarmState::Fresh, earlier, 1),
+        warm_record(
+            "second",
+            WarmState::Fresh,
+            after_one - StdDuration::from_secs(60),
+            1,
+        ),
+    ];
+    let (kept, _) = warm_cache::apply_caps(records, after_one, &limits);
+    assert_eq!(
+        kept.iter()
+            .map(|record| record.candidates.len())
+            .sum::<usize>(),
+        1
+    );
+}
+
+#[test]
+fn warm_cache_cleanup_and_corrupt_cache_are_diagnostic() {
+    let temp = tempfile::tempdir().unwrap();
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 12, 0, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let limits = CacheLimits::default();
+    let old = warm_record(
+        "old",
+        WarmState::Fresh,
+        now - StdDuration::from_secs(8 * 24 * 60 * 60),
+        1,
+    );
+    let (kept, _) = warm_cache::apply_caps(vec![old], now, &limits);
+    assert!(kept.is_empty());
+    let path = warm_cache::cache_path(temp.path(), now);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "not json").unwrap();
+    let mut warnings = Vec::new();
+    let records = warm_cache::load(temp.path(), now, "config", "profile", &mut warnings);
+    assert!(records.is_empty());
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("corrupt warm cache"))
+    );
+}
+
+#[test]
+fn warm_triggers_and_click_actions_follow_windows() {
+    for (hour, minute, expected) in [
+        (10, 29, false),
+        (10, 30, true),
+        (11, 0, true),
+        (13, 0, true),
+        (13, 1, false),
+    ] {
+        let now = Chicago
+            .with_ymd_and_hms(2024, 9, 8, hour, minute, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(warm_cache::warm_trigger(now), expected);
+    }
+    let before = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 10, 59, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let after = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 11, 0, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(warm_cache::crosses_eleven(before, after));
+    assert!(!warm_cache::crosses_eleven(after, before));
+}
+
+#[test]
+fn fixtures_contain_no_real_playable_stream_urls() {
+    for name in [
+        "nflbite-stage-one.html",
+        "nflbite-stage-two.html",
+        "nflbite-embed.html",
+    ] {
+        let body = fs::read_to_string(fixture(name)).unwrap();
+        assert!(
+            !source::contains_real_stream_url(&body),
+            "{name} contains a real stream URL"
+        );
+    }
 }

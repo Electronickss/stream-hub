@@ -13,6 +13,8 @@ use process_wrap::std::CommandWrap;
 use process_wrap::std::JobObject;
 #[cfg(unix)]
 use process_wrap::std::ProcessGroup;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use thiserror::Error;
 
 #[cfg(not(windows))]
@@ -45,6 +47,12 @@ pub enum PlaybackError {
         #[source]
         source: std::io::Error,
     },
+    #[error("player header file at {path:?} could not be written: {source}")]
+    HeaderFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +62,8 @@ pub struct LaunchRequest {
     pub player: Option<String>,
     pub screen: Option<i32>,
     pub geometry: Option<String>,
+    pub headers: Vec<String>,
+    pub cookie_header: Option<String>,
 }
 
 impl LaunchRequest {
@@ -64,6 +74,8 @@ impl LaunchRequest {
             player: None,
             screen: None,
             geometry: None,
+            headers: Vec::new(),
+            cookie_header: None,
         }
     }
 }
@@ -79,6 +91,7 @@ pub struct LaunchedPlayer {
 struct PlayerProcess {
     endpoint: String,
     child: Box<dyn ChildWrapper>,
+    header_file: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -137,7 +150,7 @@ impl PlayerManager {
         let _ = fs::create_dir_all(data_dir().join("ipc"));
         let endpoint = endpoint_for(&request.stream_id);
         remove_stale_endpoint(&endpoint);
-        let native = build_command_with_placement(
+        let mut native = build_command_with_placement(
             &player_id,
             &command,
             &request.url,
@@ -145,6 +158,23 @@ impl PlayerManager {
             request.screen,
             request.geometry.as_deref(),
         );
+        let mut header_file = None;
+        if player_id == "mpv" {
+            let public_headers: Vec<String> = request
+                .headers
+                .iter()
+                .filter(|header| !header.to_ascii_lowercase().starts_with("cookie:"))
+                .cloned()
+                .collect();
+            if !public_headers.is_empty() {
+                native.arg(format!("--http-header-fields={}", public_headers.join(",")));
+            }
+            if let Some(cookie) = &request.cookie_header {
+                let path = write_header_file(&request.stream_id, cookie)?;
+                native.arg(format!("--include={}", path.display()));
+                header_file = Some(path);
+            }
+        }
         let argv = native.get_args().map(OsString::from).collect::<Vec<_>>();
         let mut wrapped = CommandWrap::from(native);
         #[cfg(unix)]
@@ -161,6 +191,7 @@ impl PlayerManager {
             PlayerProcess {
                 endpoint: endpoint.clone(),
                 child,
+                header_file,
             },
         );
         Ok(LaunchedPlayer {
@@ -184,6 +215,9 @@ impl PlayerManager {
         let kill_result = process.child.kill();
         let wait_result = process.child.wait().map(|_| ());
         remove_stale_endpoint(&process.endpoint);
+        if let Some(path) = &process.header_file {
+            let _ = fs::remove_file(path);
+        }
         kill_result
             .and(wait_result)
             .map_err(|source| PlaybackError::Stop {
@@ -280,6 +314,48 @@ pub fn build_command_with_placement(
 
 pub fn geometry_string(rect: &crate::layout::Rect) -> String {
     format!("{}x{}+{}+{}", rect.width, rect.height, rect.x, rect.y)
+}
+
+fn header_file_path(stream_id: &str) -> PathBuf {
+    let safe: String = stream_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    crate::config::data_dir()
+        .join("headers")
+        .join(format!("{safe}.conf"))
+}
+
+fn write_header_file(stream_id: &str, cookie: &str) -> Result<PathBuf, PlaybackError> {
+    let path = header_file_path(stream_id);
+    let parent = path.parent().ok_or_else(|| PlaybackError::HeaderFile {
+        path: path.clone(),
+        source: std::io::Error::other("header file has no parent directory"),
+    })?;
+    fs::create_dir_all(parent).map_err(|source| PlaybackError::HeaderFile {
+        path: path.clone(),
+        source,
+    })?;
+    fs::write(&path, format!("http-header-fields=Cookie: {cookie}\n")).map_err(|source| {
+        PlaybackError::HeaderFile {
+            path: path.clone(),
+            source,
+        }
+    })?;
+    #[cfg(unix)]
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+        PlaybackError::HeaderFile {
+            path: path.clone(),
+            source,
+        }
+    })?;
+    Ok(path)
 }
 
 fn endpoint_for(stream_id: &str) -> String {

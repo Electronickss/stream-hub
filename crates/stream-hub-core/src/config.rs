@@ -144,6 +144,7 @@ pub enum ViewMode {
     List,
     Detail,
     Grid,
+    Board,
 }
 
 impl ViewMode {
@@ -152,6 +153,7 @@ impl ViewMode {
             Self::List => "list",
             Self::Detail => "detail",
             Self::Grid => "grid",
+            Self::Board => "board",
         }
     }
 }
@@ -369,7 +371,7 @@ fn sanitize_config_values(raw: &mut serde_yaml::Value, warnings: &mut Vec<String
         let invalid = view.get(&key).is_some_and(|value| {
             !value
                 .as_str()
-                .is_some_and(|mode| matches!(mode, "list" | "detail" | "grid"))
+                .is_some_and(|mode| matches!(mode, "list" | "detail" | "grid" | "board"))
         });
         if view.get(&key).is_none() || invalid {
             if invalid {

@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "kind": "capture_fixture",
+  "site_id": "streameast-live",
+  "target_id": "streameast-live",
+  "url": "https://v2.streameast.ga/",
+  "capture": {
+    "method": "curl_static_html",
+    "http_status": 200,
+    "content_type": "text/html",
+    "body_received": false,
+    "redirect_cap": 3,
+    "curl_exit_code": 47
+  },
+  "observed": {
+    "challenge": false,
+    "sso_gate": true,
+    "redirect_chain": [
+      {
+        "hop": 1,
+        "from": "https://v2.streameast.ga/",
+        "status": 302,
+        "to": "https://auth.example.invalid/sso?return_to=<redacted>",
+        "cross_domain": true
+      },
+      {
+        "hop": 2,
+        "from": "https://auth.example.invalid/sso?return_to=<redacted>",
+        "status": 302,
+        "to": "https://v2.streameast.ga/connect.php?redirect=<redacted>",
+        "cross_domain": false
+      },
+      {
+        "hop": 3,
+        "from": "https://v2.streameast.ga/connect.php?redirect=<redacted>",
+        "status": 302,
+        "to": "https://auth.example.invalid/sso?return_to=<redacted>",
+        "cross_domain": true
+      }
+    ]
+  },
+  "redaction": {
+    "playable_stream_urls": "<redacted>",
+    "cookie_values": "<redacted>",
+    "tokens": "<redacted>",
+    "session_headers": "<redacted>",
+    "auth_host": "auth.example.invalid"
+  }
+}

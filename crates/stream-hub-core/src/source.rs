@@ -113,12 +113,19 @@ pub enum CandidateOrigin {
     Discovered { preset: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CandidateHealth {
     #[default]
     Unknown,
-    Healthy,
-    Unhealthy,
+    Ok,
+    Failed,
+}
+
+#[allow(non_upper_case_globals)]
+impl CandidateHealth {
+    pub const Healthy: Self = Self::Ok;
+    pub const Unhealthy: Self = Self::Failed;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -146,14 +153,14 @@ impl Candidate {
         i64::from(self.priority)
             + if self.human_pass { 100 } else { 0 }
             + match self.health {
-                CandidateHealth::Healthy => 50,
+                CandidateHealth::Ok => 50,
                 CandidateHealth::Unknown => 0,
-                CandidateHealth::Unhealthy => -1_000,
+                CandidateHealth::Failed => -1_000,
             }
     }
 
     pub fn eligible(&self) -> bool {
-        self.playable && self.health == CandidateHealth::Healthy
+        self.playable && self.health == CandidateHealth::Ok
     }
 }
 
@@ -300,9 +307,9 @@ fn validate_file(
             Ok(()) => {
                 let playable = is_playable_url(&entry.url);
                 let health = if playable {
-                    CandidateHealth::Healthy
+                    CandidateHealth::Ok
                 } else {
-                    CandidateHealth::Unhealthy
+                    CandidateHealth::Failed
                 };
                 load.candidates.push(Candidate {
                     id: entry.id.clone(),

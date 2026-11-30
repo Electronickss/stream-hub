@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "kind": "capture_fixture",
+  "site_id": "nflbite",
+  "target_id": "nflbite-home",
+  "url": "https://www.nflbite.is",
+  "capture": {
+    "method": "curl_static_html",
+    "http_status": 200,
+    "content_type": "text/html",
+    "body_bytes_approx": 62827,
+    "title": "Reddit NFL Streams Free | NFLBITE",
+    "redirects": 0
+  },
+  "observed": {
+    "static_matchup_cards": true,
+    "team_link_count": 32,
+    "selectors": [
+      "a[href*=\"/teams/\"][href$=\"-live-stream/\"]",
+      "a[href*=\"-vs-\"]",
+      "div.hover-box.pointer",
+      "p.bg-light-gray.rounded-pill",
+      "img.team-logo-img",
+      "h3"
+    ],
+    "nav_paths": [
+      "/nflstreams/",
+      "/live-scores/",
+      "/nfl-redzone-live-stream/",
+      "/teams/<Team-Slug>-live-stream/",
+      "/teams/",
+      "/nflnews/",
+      "/news/<slug>/<id>",
+      "/date/yesterday",
+      "/date/tomorrow"
+    ],
+    "stage_one_hrefs": [
+      "https://www.nflbite.is/teams/example-team-a-vs-example-team-b-live-stream/"
+    ],
+    "stage_one_resolution": "first_party_event_page",
+    "challenge": false,
+    "special_headers": false,
+    "cookies": false
+  },
+  "redaction": {
+    "playable_stream_urls": "<redacted>",
+    "cookie_values": "<redacted>",
+    "tokens": "<redacted>",
+    "session_headers": "<redacted>"
+  }
+}

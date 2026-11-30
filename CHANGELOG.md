@@ -1,0 +1,18 @@
+# Changelog
+
+## [0.1.3.0] - 2026-11-25
+
+### Added
+- You can now find live stream candidates from supported static HTML pages with aggregator-first discovery, ranked by health, source rank, and page order.
+- You can now preload candidate lists through manual warm passes, the 10:30-13:00 CT warm window, or the 11:00 CT in-app trigger, with fresh, stale, warming, missing, and failed states.
+- You can now import a session manually to unlock discovered streams that require a cookie, without showing or storing the cookie in the UI.
+- The app now launches the best healthy discovered candidate automatically, with up to three fallbacks and a `Choose stream` override if you want to pick yourself.
+
+### Changed
+- Discovered streams now participate in the existing list, grid, board, detail, and multi-monitor launch flows.
+- Discovery now seeds the researched target list into app config and keeps fetches on first-party, public HTTP targets.
+- Warm cache writes now deduplicate candidates, retain the newest record, and avoid stale day files.
+
+### Fixed
+- Session headers are now scoped per aggregator and host, and cookies are no longer passed through player arguments.
+- Discovery redirects, stage-two links, embeds, health probes, and playback now reject private network targets and avoid sending session headers to off-host URLs.
