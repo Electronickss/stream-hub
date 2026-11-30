@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.4.0] - 2026-11-30
+
+### Fixed
+- The packaged app no longer panics while refreshing the schedule and sources. Warm discovery now runs on a scoped worker thread instead of nesting Tokio runtimes.
+
 ## [0.1.3.0] - 2026-11-25
 
 ### Added

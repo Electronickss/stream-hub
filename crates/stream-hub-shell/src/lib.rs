@@ -996,33 +996,40 @@ pub struct NetworkWarmRunner;
 
 impl WarmDiscoveryRunner for NetworkWarmRunner {
     fn run(&self, request: &WarmRequest) -> Result<WarmOutcome, String> {
-        let runtime = Runtime::new().map_err(|error| error.to_string())?;
-        runtime.block_on(async {
-            let http = ReqwestDiscoveryHttpClient::new(request.timeout)
-                .map_err(|error| error.to_string())?;
-            let mut output = resolver::discover_with_session(
-                &request.registry,
-                &request.profiles,
-                &request.games,
-                &http,
-                &request.limits,
-                request.now,
-                &request.session_headers,
-                Some(&request.assets),
-            )
-            .await;
-            resolver::probe_health(
-                &mut output.candidates,
-                &http,
-                &request.limits,
-                &mut output.warnings,
-            )
-            .await;
-            Ok(WarmOutcome {
-                discovered: output.candidates,
-                warnings: output.warnings,
-                pages_fetched: output.pages_fetched,
-            })
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let runtime = Runtime::new().map_err(|error| error.to_string())?;
+                    runtime.block_on(async {
+                        let http = ReqwestDiscoveryHttpClient::new(request.timeout)
+                            .map_err(|error| error.to_string())?;
+                        let mut output = resolver::discover_with_session(
+                            &request.registry,
+                            &request.profiles,
+                            &request.games,
+                            &http,
+                            &request.limits,
+                            request.now,
+                            &request.session_headers,
+                            Some(&request.assets),
+                        )
+                        .await;
+                        resolver::probe_health(
+                            &mut output.candidates,
+                            &http,
+                            &request.limits,
+                            &mut output.warnings,
+                        )
+                        .await;
+                        Ok(WarmOutcome {
+                            discovered: output.candidates,
+                            warnings: output.warnings,
+                            pages_fetched: output.pages_fetched,
+                        })
+                    })
+                })
+                .join()
+                .unwrap_or_else(|_| Err("warm discovery thread panicked".into()))
         })
     }
 }
@@ -2889,6 +2896,37 @@ mod tests {
     #[test]
     fn displays_from_headless_frame_are_empty() {
         assert!(displays_from_frame(&eframe::Frame::_new_kittest()).is_empty());
+    }
+
+    #[test]
+    fn network_warm_runner_runs_from_inside_an_existing_runtime() {
+        let mut registry = AggregatorRegistry::default();
+        registry.aggregators.clear();
+        let request = WarmRequest {
+            registry,
+            profiles: Vec::new(),
+            games: Vec::new(),
+            assets: TeamAssets {
+                teams: BTreeMap::new(),
+                fetched_at: Utc::now(),
+                cache_state: CacheState::Fresh,
+                served_from_cache: false,
+                warnings: Vec::new(),
+            },
+            session_headers: BTreeMap::new(),
+            limits: DiscoveryLimits::default(),
+            now: Utc::now(),
+            timeout: Duration::from_secs(1),
+            config_fingerprint: "config".into(),
+            profile_fingerprint: "profiles".into(),
+            cache_generation: warm_cache::generation(),
+        };
+        let runtime = Runtime::new().expect("runtime");
+        let outcome = runtime
+            .block_on(async { NetworkWarmRunner.run(&request) })
+            .expect("warm run");
+        assert!(outcome.discovered.is_empty());
+        assert_eq!(outcome.pages_fetched, 0);
     }
 
     #[test]
