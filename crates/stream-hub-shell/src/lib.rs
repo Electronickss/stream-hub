@@ -343,6 +343,13 @@ pub fn warm_state_for(records: &[WarmRecord], event_key: &str, now: DateTime<Utc
         .unwrap_or(WarmState::Missing)
 }
 
+impl App {
+    #[allow(dead_code)]
+    pub fn last_warm_notice(&self) -> Option<&str> {
+        self.last_warm_notice.as_deref()
+    }
+}
+
 pub fn board_tile_label(event: &BoardEvent, state: WarmState) -> String {
     format!(
         "{} — {} — {} candidate(s) — warm: {}",
@@ -1364,6 +1371,7 @@ struct App {
     warm_records: Vec<WarmRecord>,
     warm_task: Option<JoinHandle<Result<(WarmOutcome, WarmRequest), String>>>,
     warm_notice: Option<String>,
+    last_warm_notice: Option<String>,
     pending_click: Option<PendingWarmClick>,
     last_warm_check: DateTime<Utc>,
     selected_aggregator_id: String,
@@ -1466,6 +1474,7 @@ impl App {
             warm_records,
             warm_task: None,
             warm_notice: None,
+            last_warm_notice: None,
             pending_click: None,
             last_warm_check: now,
             selected_aggregator_id,
@@ -1660,6 +1669,7 @@ impl App {
             runner.run(&request).map(|outcome| (outcome, request))
         }));
         self.warm_notice = notice.map(str::to_owned);
+        self.last_warm_notice = self.warm_notice.clone();
         self.status = "Warming candidates...".into();
     }
 

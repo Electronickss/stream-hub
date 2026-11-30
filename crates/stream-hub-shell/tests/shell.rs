@@ -368,6 +368,7 @@ mod shell_app {
                 warm_records: fixture.warm_records,
                 warm_task: None,
                 warm_notice: None,
+                last_warm_notice: None,
                 pending_click: None,
                 last_warm_check: now,
                 selected_aggregator_id: fixture.selected_aggregator_id,
@@ -438,6 +439,10 @@ mod shell_app {
 
             pub fn warm_requests(&self) -> Vec<WarmRequest> {
                 self.services.warm_runner.requests()
+            }
+
+            pub fn last_warm_notice(&self) -> Option<String> {
+                self.app.borrow().last_warm_notice().map(str::to_owned)
             }
 
             pub fn warm_state(&self, event_key: &str) -> WarmState {
@@ -1985,7 +1990,10 @@ fn crossing_eleven_starts_bounded_warm() {
     }
 
     assert!(!app.warm_requests().is_empty());
-    assert!(app.status().contains("Automatic warm window"));
+    assert_eq!(
+        app.last_warm_notice().as_deref(),
+        Some("Automatic warm window started")
+    );
 }
 
 #[test]
@@ -1998,9 +2006,19 @@ fn manual_warm_button_starts_pass() {
     open_settings(&mut harness);
     harness.get_by_label("Warm now").click();
     harness.run();
+    for _ in 0..20 {
+        if app.warm_requests().len() == 1 {
+            break;
+        }
+        harness.run();
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     assert_eq!(app.warm_requests().len(), 1);
-    assert!(app.status().contains("Manual warm requested"));
+    assert_eq!(
+        app.last_warm_notice().as_deref(),
+        Some("Manual warm requested")
+    );
 }
 
 #[test]
@@ -2343,13 +2361,22 @@ fn discovered_layout_bounds_persist_across_restart() {
             .next()
             .unwrap();
     candidate.player = Some("discovered-player".into());
+    let assets = named_assets(&[("KC", "Kansas City Chiefs"), ("BAL", "Baltimore Ravens")]);
+    let event = stream_hub_shell::board_events(std::slice::from_ref(&game), &[], &assets, now)
+        .into_iter()
+        .next()
+        .unwrap();
     let mut fixture =
-        shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List).with_clock(now);
+        shell_app::test_support::Fixture::new(vec![game], config::ViewMode::Board).with_clock(now);
+    fixture.assets = assets;
     fixture.candidates = vec![candidate];
-    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    fixture.warm_records = vec![fixture_warm_record(&event.event_key, now, WarmState::Fresh)];
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
     harness.run();
 
-    harness.get_by_label("Watch").click();
+    harness
+        .get_by_label(format!("Watch {}", event.label).as_str())
+        .click();
     harness.run();
 
     for _ in 0..20 {
