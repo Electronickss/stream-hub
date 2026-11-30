@@ -1976,6 +1976,13 @@ fn crossing_eleven_starts_bounded_warm() {
     app.set_now(after);
     harness.run();
     harness.run();
+    for _ in 0..20 {
+        if !app.warm_requests().is_empty() {
+            break;
+        }
+        harness.run();
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     assert!(!app.warm_requests().is_empty());
     assert!(app.status().contains("Automatic warm window"));
@@ -2112,13 +2119,11 @@ fn board_tile_shows_full_matchup_and_warm_state() {
     let (mut harness, _app) = harness_for_app(fixture, egui::vec2(1200.0, 1200.0));
     harness.run();
 
-    assert!(
-        harness
-            .query_by_label(
-                "Kansas City Chiefs at Baltimore Ravens — Sun 12:00 — 0 candidate(s) — warm: fresh"
-            )
-            .is_some()
+    let expected_label = format!(
+        "Kansas City Chiefs at Baltimore Ravens — {} — 0 candidate(s) — warm: fresh",
+        event.kickoff_at.with_timezone(&Local).format("%a %H:%M")
     );
+    assert!(harness.query_by_label(expected_label.as_str()).is_some());
     assert!(harness.query_by_label_contains("warm: fresh").is_some());
 }
 
@@ -2328,6 +2333,7 @@ fn discovered_streams_keep_independent_display_assignment() {
 #[test]
 fn discovered_layout_bounds_persist_across_restart() {
     let _data = TestDataDir::new();
+    let now = Utc.with_ymd_and_hms(2026, 10, 25, 15, 30, 0).unwrap();
     let game = sunday_game("discovered-persist-game", "BAL", "KC");
     let discovered = discovered_candidate(&game, 0, "https://example.invalid/persist-feed");
     let stream_id = discovered.id.clone();
@@ -2337,7 +2343,8 @@ fn discovered_layout_bounds_persist_across_restart() {
             .next()
             .unwrap();
     candidate.player = Some("discovered-player".into());
-    let mut fixture = shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List);
+    let mut fixture =
+        shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List).with_clock(now);
     fixture.candidates = vec![candidate];
     let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
     harness.run();
@@ -2345,6 +2352,17 @@ fn discovered_layout_bounds_persist_across_restart() {
     harness.get_by_label("Watch").click();
     harness.run();
 
+    for _ in 0..20 {
+        let saved = stream_hub_core::layout::load_state().unwrap();
+        if saved
+            .records
+            .iter()
+            .any(|record| record.stream_id == stream_id)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let saved = stream_hub_core::layout::load_state().unwrap();
     let saved_record = saved
         .records
