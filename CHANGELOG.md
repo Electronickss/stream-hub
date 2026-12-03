@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.6.0] - 2026-12-03
+
+### Added
+- You can now leave the game detail view and return to the game list with a "Back to Games" button.
+- You can now write a default configuration file from the Settings panel with a "Generate Default Config" button.
+
 ## [0.1.4.0] - 2026-11-30
 
 ### Fixed
