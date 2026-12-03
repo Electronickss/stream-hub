@@ -658,6 +658,7 @@ pub struct SettingsControlState {
     pub apply_lookahead: bool,
     pub refresh_assets: bool,
     pub warm_now: bool,
+    pub generate_default_config: bool,
     pub solve_check: bool,
     pub solved_clicked: bool,
     pub save_session: bool,
@@ -680,6 +681,7 @@ impl Default for SettingsControlState {
             apply_lookahead: false,
             refresh_assets: false,
             warm_now: false,
+            generate_default_config: false,
             solve_check: false,
             solved_clicked: false,
             save_session: false,
@@ -822,6 +824,8 @@ pub fn render_settings_controls_with(
             }
             state.refresh_assets = ui.button("Refresh assets").clicked();
             state.warm_now = ui.button("Warm now").clicked();
+
+        state.generate_default_config = ui.button("Generate Default Config").clicked();
         });
         ui.collapsing("Session handoff", |ui| {
             let ids = state.session.aggregator_ids.clone();
@@ -1951,6 +1955,19 @@ impl App {
         self.refresh_with_notice(status);
     }
 
+    fn save_default_config(&mut self) {
+        match stream_hub_core::config::write_default_config() {
+            Ok(()) => {
+                self.status = "Default configuration written to config file".to_string();
+                self.reload_config_warnings();
+                self.refresh_with_notice("Default config written");
+            }
+            Err(error) => {
+                self.status = format!("Could not write default config: {error}");
+            }
+        }
+    }
+
     fn save_view_mode(&mut self, mode: ViewMode) {
         let status = match apply_view_mode_input(&mut self.config, mode) {
             Ok(status) => status,
@@ -2405,6 +2422,11 @@ impl App {
     }
 
     fn ui_game_detail(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Back to Games").clicked() {
+            self.selected_game_id.clear();
+            self.save_view_mode(ViewMode::List);
+            return;
+        }
         let Some(game) = self
             .games
             .iter()
@@ -2578,6 +2600,10 @@ impl App {
         if controls.warm_now {
             self.start_warm_pass(None, Some("Manual warm requested"));
         }
+        if controls.generate_default_config {
+            self.save_default_config();
+        }
+
         if controls.solve_check {
             self.solve_check();
         }
