@@ -34,7 +34,7 @@ team-assets/
 - If an image refresh fails, the last good cached path for that asset is kept and a warning is recorded.
 - At most 128 team rows are used; extra rows are ignored with an actionable warning so a large CSV cannot amplify into unbounded download jobs.
 - Any non-empty HTTP 200 response up to 4 MiB is cached with a `.png` extension; decoding at render time decides whether it is usable.
-- Only `a.espncdn.com`, `upload.wikimedia.org`, `raw.githubusercontent.com`, and `github.com` are accepted as asset hosts.
+- Only `a.espncdn.com`, `upload.wikimedia.org`, `raw.githubusercontent.com`, and `github.com` are accepted as asset hosts, plus GitHub's release-asset redirect hosts (`release-assets.githubusercontent.com`, `objects.githubusercontent.com`). Redirects to any other host are stopped rather than followed.
 - Malformed rows, invalid colors, oversized responses, and disallowed hosts are skipped with warnings; valid teams are still used.
 - When the network fails but a cache exists, the last good cache is served as stale with a visible warning.
 - When no cache and no network are available, the schedule still loads and team abbreviations are used as the text fallback.
@@ -61,3 +61,6 @@ team-assets/
 - `undecodable_asset_shows_abbreviation`
 - `rendered_logo_has_text_equivalent`
 - `stale_schedule_or_assets_warning_is_visible`
+- `github_release_asset_redirect_hosts_are_allowed`
+- `team_asset_redirect_to_allowed_origin_is_followed`
+- `team_asset_redirect_cannot_escape_allowed_origin`

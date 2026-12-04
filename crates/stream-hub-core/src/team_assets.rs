@@ -21,11 +21,13 @@ pub const CACHE_VERSION: u32 = 1;
 pub const MAX_TEAM_ASSET_ROWS: usize = 128;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_IMAGE_DOWNLOADS: usize = 8;
-const ALLOWED_ASSET_HOSTS: [&str; 4] = [
+const ALLOWED_ASSET_HOSTS: [&str; 6] = [
     "a.espncdn.com",
     "upload.wikimedia.org",
     "raw.githubusercontent.com",
     "github.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
 ];
 
 fn origin_matches(url: &Url, allowed: &[String]) -> bool {
