@@ -2269,6 +2269,7 @@ fn board_failed_tile_shows_diagnostics_hint() {
 
 #[test]
 fn board_watch_launches_game_candidate() {
+    let _data = TestDataDir::new();
     let now = Utc.with_ymd_and_hms(2026, 10, 25, 15, 30, 0).unwrap();
     let game = sunday_game("board-launch-game", "BAL", "KC");
     let candidates = vec![probe_candidate(&game.game_id, 0, "board feed")];
@@ -2299,6 +2300,7 @@ fn board_watch_launches_game_candidate() {
 
 #[test]
 fn board_watch_launches_redzone_candidate() {
+    let _data = TestDataDir::new();
     let now = Utc.with_ymd_and_hms(2026, 10, 25, 15, 30, 0).unwrap();
     let game = sunday_game("redzone-game", "BAL", "KC");
     let mut candidate = probe_candidate(REDZONE_GAME_ID, 0, "redzone feed");
@@ -2501,7 +2503,17 @@ fn discovered_layout_bounds_persist_across_restart() {
         .records
         .iter()
         .find(|record| record.stream_id == stream_id)
-        .unwrap_or_else(|| panic!("layout record for {stream_id} was not persisted"));
+        .unwrap_or_else(|| {
+            let path = stream_hub_core::layout::state_path();
+            panic!(
+                "layout record for {stream_id} was not persisted; status={:?}; path={:?}; exists={}; contents={:?}; live={:?}",
+                app.status(),
+                path,
+                path.exists(),
+                fs::read_to_string(&path).ok(),
+                app.layout_records(),
+            )
+        });
     let live_record = app
         .layout_records()
         .into_iter()
