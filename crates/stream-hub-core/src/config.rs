@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::diagnostics;
+
 pub const CONFIG_VERSION: u32 = 1;
 pub const APP_DIR: &str = "stream-hub";
 
@@ -421,6 +423,22 @@ fn unknown_keys(value: &serde_yaml::Value, known: &[&str]) -> Vec<String> {
 }
 
 pub fn load() -> Result<(Config, Vec<String>), ConfigError> {
+    let result = load_inner();
+    match &result {
+        Ok((_, warnings)) => diagnostics::info(
+            "config",
+            format!(
+                "config loaded from {} with {} warning(s)",
+                config_path().display(),
+                warnings.len()
+            ),
+        ),
+        Err(error) => diagnostics::error("config", format!("config load failed: {error}")),
+    }
+    result
+}
+
+fn load_inner() -> Result<(Config, Vec<String>), ConfigError> {
     ensure_state_dirs()?;
     let path = config_path();
     if !path.exists() {
@@ -457,6 +475,18 @@ pub fn load() -> Result<(Config, Vec<String>), ConfigError> {
 }
 
 pub fn save(config: &Config) -> Result<(), ConfigError> {
+    let result = save_inner(config);
+    match &result {
+        Ok(()) => diagnostics::info(
+            "config",
+            format!("config saved to {}", config_path().display()),
+        ),
+        Err(error) => diagnostics::error("config", format!("config save failed: {error}")),
+    }
+    result
+}
+
+fn save_inner(config: &Config) -> Result<(), ConfigError> {
     config.validate()?;
     ensure_state_dirs()?;
     let path = config_path();
