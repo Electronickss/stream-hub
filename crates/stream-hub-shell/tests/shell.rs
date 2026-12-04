@@ -1628,6 +1628,7 @@ fn game_list_row_callbacks_fire_in_rendered_ui() {
 
 #[test]
 fn game_detail_launch_button_passes_selected_candidate() {
+    let _data = TestDataDir::new();
     let day = Local::now().date_naive();
     let game = named_game("detail-game", "BAL", "KC", day, 17);
     let candidates = vec![
@@ -2195,6 +2196,7 @@ fn three_failed_launches_report_diagnostics() {
 
 #[test]
 fn choose_stream_radio_launches_selected_candidate() {
+    let _data = TestDataDir::new();
     let game = sunday_game("choose-stream-game", "BAL", "KC");
     let candidates = vec![
         probe_candidate(&game.game_id, 0, "primary feed"),

@@ -18,7 +18,7 @@ The client MUST obtain team colors, square logos, and wordmarks from the publish
 - **THEN** schedule games still resolve to that team's assets by abbreviation
 
 ### Requirement: Bounded team asset fetch
-Team asset requests MUST be HTTPS-only, limited to the published nflverse asset hosts, bounded by a configured timeout and response byte limit, and MUST reject malformed rows without discarding valid ones.
+Team asset requests MUST be HTTPS-only, limited to the published nflverse asset hosts and their GitHub release-asset redirect hosts, bounded by a configured timeout and response byte limit, and MUST reject malformed rows without discarding valid ones.
 
 #### Scenario: Oversized asset response
 - **WHEN** the team dataset response exceeds the configured byte limit
@@ -31,6 +31,10 @@ Team asset requests MUST be HTTPS-only, limited to the published nflverse asset 
 #### Scenario: Non-allowlisted asset host
 - **WHEN** a team row points its logo at a host outside the configured nflverse asset hosts
 - **THEN** that logo is ignored and no request is made to the host
+
+#### Scenario: GitHub release asset redirect
+- **WHEN** the published dataset or a GitHub-hosted asset responds with a redirect to a GitHub release-asset host
+- **THEN** the client follows the redirect within the allowlisted hosts instead of treating the redirect as a failed fetch
 
 ### Requirement: Team asset cache and offline fallback
 Fetched team assets MUST be cached in the per-OS application data directory, fetched conditionally using validators, and the last successful cache MUST be served with a visible staleness signal when the source is unreachable.

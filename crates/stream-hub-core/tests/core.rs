@@ -1796,6 +1796,64 @@ async fn team_asset_redirect_cannot_escape_allowed_origin() {
     );
 }
 
+#[test]
+fn github_release_asset_redirect_hosts_are_allowed() {
+    for host in [
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+    ] {
+        let url = format!("https://{host}/github-production-release-asset/asset");
+        assert!(
+            team_assets::is_allowed_asset_host(&url),
+            "{host} must be allowlisted so github.com release assets can follow their redirect"
+        );
+    }
+}
+
+#[tokio::test]
+async fn team_asset_redirect_to_allowed_origin_is_followed() {
+    let (target_url, target_handle) = spawn_server(1, |_| http_response("200 OK", "", "png")).await;
+    let location = target_url.replacen("127.0.0.1", "localhost", 1);
+    let redirect_location = location.clone();
+    let (url, handle) = spawn_server(1, move |_| {
+        http_response(
+            "302 Found",
+            &format!("Location: {redirect_location}\r\n"),
+            "",
+        )
+    })
+    .await;
+    let origin = |url: &str| {
+        url.split_once("://")
+            .unwrap()
+            .1
+            .split('/')
+            .next()
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let client = ReqwestTeamAssetsHttpClient::with_allowed_origins(
+        StdDuration::from_secs(5),
+        &[
+            format!("http://{}", origin(&url)),
+            format!("http://{}", origin(&location)),
+        ],
+    )
+    .unwrap();
+    let response = client.get(&url, None, None, 1024).await.unwrap();
+    handle.await.unwrap();
+    assert_eq!(
+        response.status, 200,
+        "an allowlisted redirect target must be followed, got status {}",
+        response.status
+    );
+    assert_eq!(response.body, b"png");
+    target_handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn versioned_team_asset_cache_rejects_missing_and_mismatched_schema() {
     let temp = tempfile::tempdir().unwrap();
