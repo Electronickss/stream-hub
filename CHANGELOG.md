@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.7.0] - 2026-12-04
+
+### Fixed
+- "Generate Default Config" now opens a native Save dialog prefilled with `config.yaml` and writes to the path you choose; cancelling leaves your files unchanged.
+- When discovery finds no streams, the Diagnostics panel now explains why (no aggregators enabled, no pages fetched, or pages fetched without matching candidates) instead of showing an empty game detail.
+- The layout persistence test no longer races other tests over the shared data directory.
+
 ## [0.1.6.0] - 2026-12-03
 
 ### Added
