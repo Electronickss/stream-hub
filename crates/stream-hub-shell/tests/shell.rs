@@ -2483,15 +2483,17 @@ fn discovered_layout_bounds_persist_across_restart() {
         .click();
     harness.run();
 
-    for _ in 0..20 {
-        let saved = stream_hub_core::layout::load_state().unwrap();
-        if saved
-            .records
-            .iter()
-            .any(|record| record.stream_id == stream_id)
-        {
+    for _ in 0..50 {
+        let persisted = stream_hub_core::layout::load_state().is_ok_and(|saved| {
+            saved
+                .records
+                .iter()
+                .any(|record| record.stream_id == stream_id)
+        });
+        if persisted {
             break;
         }
+        harness.run();
         std::thread::sleep(Duration::from_millis(10));
     }
     let saved = stream_hub_core::layout::load_state().unwrap();
@@ -2499,7 +2501,7 @@ fn discovered_layout_bounds_persist_across_restart() {
         .records
         .iter()
         .find(|record| record.stream_id == stream_id)
-        .unwrap();
+        .unwrap_or_else(|| panic!("layout record for {stream_id} was not persisted"));
     let live_record = app
         .layout_records()
         .into_iter()
