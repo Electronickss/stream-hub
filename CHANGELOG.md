@@ -7,6 +7,11 @@
 - When discovery finds no streams, the Diagnostics panel now explains why (no aggregators enabled, no pages fetched, or pages fetched without matching candidates) instead of showing an empty game detail.
 - The layout persistence test no longer races other tests over the shared data directory.
 
+
+## [0.1.8.0] - 2026-12-04
+
+### Added
+- Broad diagnostic logging across config, schedule, team assets, and resolver; log file at logs/stream-hub.log with 1 MiB rotation and component-level messages.
 ## [0.1.6.0] - 2026-12-03
 
 ### Added
