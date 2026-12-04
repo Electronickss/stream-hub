@@ -4,7 +4,7 @@
 
 Adds a board mode and aggregator/session controls to the existing schedule shell without removing the v0.1.2 list, detail, and grid views.
 
-## ADDED Requirements
+## MODIFIED Requirements
 
 ### Requirement: Schedule view modes
 The shell MUST offer exactly four schedule view modes, `list`, `detail`, `grid`, and `board`, with `list` as the default, and MUST keep the active mode in the versioned configuration across restarts.

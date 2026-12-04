@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-11-30
+goal: Fix v0.1.4 packaged refresh panic and release a verified patch.
+skip_specs: true

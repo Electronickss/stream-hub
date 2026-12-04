@@ -74,8 +74,10 @@
 
 - [x] 10.1 Add `docs/aggregators.md`, `docs/site-research.md`, and fixture redaction guidance; update source/schedule docs for registry, parser profiles, warm cache, board, Choose file, and manual session handoff. Verify docs contain no playable stream URLs and match config keys.
 - [x] 10.2 Run the full verification gate: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo audit`, `cargo deny check`, `cargo run -p stream-hub-macos -- --smoke-test`, `git diff --check`, plus strict OpenSpec validate/status.
-- [ ] 10.3 Verify release workflow produces tag `v0.1.3` with `SHA256SUMS` and four platform assets; verify asset names with `gh release view v0.1.3 --json assets --jq '.assets[].name'` and checksums with `shasum -a 256 -c SHA256SUMS`.
-- [ ] 10.4 Follow up after implementation: request review, then archive the change with the OpenSpec archive workflow so delta specs are promoted.
+- [x] 10.3 Verify release workflow produces tag `v0.1.3` with `SHA256SUMS` and four platform assets; verify asset names with `gh release view v0.1.3 --json assets --jq '.assets[].name'` and checksums with `shasum -a 256 -c SHA256SUMS`.
+  - Release run `46479256180` published https://github.com/Electronickss/stream-hub/releases/tag/v0.1.3 with `SHA256SUMS`, both macOS DMGs, the Linux binary, and the Windows executable.
+  - `shasum -a 256 -c SHA256SUMS` matched all four assets.
+- [x] 10.4 Follow up after implementation: request review, then archive the change with the OpenSpec archive workflow so delta specs are promoted.
 
 ## Workflow follow-up
 

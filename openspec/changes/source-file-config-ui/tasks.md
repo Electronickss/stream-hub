@@ -21,10 +21,12 @@
 
 ## 4. Verify
 
-- [ ] 4.1 Run the full local gate: fmt, tests, clippy, audit gates, OpenSpec validation, and `git diff --check`
-  - Passed locally: `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `openspec validate --all --strict`, `git diff --check`, and the macOS `--smoke-test`.
-  - Not available locally: `cargo audit` and `cargo deny check` are not installed; CI runs both on ubuntu-latest.
+- [x] 4.1 Run the full local gate: fmt, tests, clippy, audit gates, OpenSpec validation, and `git diff --check`
+  - Passed locally: `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo audit`, `cargo deny check`, `openspec validate --all --strict`, `git diff --check`, and the macOS `--smoke-test`.
+  - Re-verified on 2026-11-30 after the v0.1.3 release; `cargo audit` and `cargo deny check` now run locally as well as in CI.
 - [ ] 4.2 Verify in a packaged app that saving a path refreshes candidates without restarting
+  - Blocked on a packaged build containing the warm-runtime fix: v0.1.3 DMG refresh panicked with `Cannot start a runtime from within a runtime`; the debug build now loads 15 games without the panic.
+  - Automated shell coverage passes via `source_path_save_clear_still_refreshes`, but the manual packaged-app check still needs a rebuilt DMG.
 - [x] 4.3 Record regression test names and verification evidence in the PR description (PR #7)
 
 ## 5. Fix regressions found during verification

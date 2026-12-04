@@ -658,6 +658,7 @@ pub struct SettingsControlState {
     pub apply_lookahead: bool,
     pub refresh_assets: bool,
     pub warm_now: bool,
+    pub generate_default_config: bool,
     pub solve_check: bool,
     pub solved_clicked: bool,
     pub save_session: bool,
@@ -680,6 +681,7 @@ impl Default for SettingsControlState {
             apply_lookahead: false,
             refresh_assets: false,
             warm_now: false,
+            generate_default_config: false,
             solve_check: false,
             solved_clicked: false,
             save_session: false,
@@ -822,6 +824,8 @@ pub fn render_settings_controls_with(
             }
             state.refresh_assets = ui.button("Refresh assets").clicked();
             state.warm_now = ui.button("Warm now").clicked();
+
+        state.generate_default_config = ui.button("Generate Default Config").clicked();
         });
         ui.collapsing("Session handoff", |ui| {
             let ids = state.session.aggregator_ids.clone();
@@ -996,33 +1000,40 @@ pub struct NetworkWarmRunner;
 
 impl WarmDiscoveryRunner for NetworkWarmRunner {
     fn run(&self, request: &WarmRequest) -> Result<WarmOutcome, String> {
-        let runtime = Runtime::new().map_err(|error| error.to_string())?;
-        runtime.block_on(async {
-            let http = ReqwestDiscoveryHttpClient::new(request.timeout)
-                .map_err(|error| error.to_string())?;
-            let mut output = resolver::discover_with_session(
-                &request.registry,
-                &request.profiles,
-                &request.games,
-                &http,
-                &request.limits,
-                request.now,
-                &request.session_headers,
-                Some(&request.assets),
-            )
-            .await;
-            resolver::probe_health(
-                &mut output.candidates,
-                &http,
-                &request.limits,
-                &mut output.warnings,
-            )
-            .await;
-            Ok(WarmOutcome {
-                discovered: output.candidates,
-                warnings: output.warnings,
-                pages_fetched: output.pages_fetched,
-            })
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let runtime = Runtime::new().map_err(|error| error.to_string())?;
+                    runtime.block_on(async {
+                        let http = ReqwestDiscoveryHttpClient::new(request.timeout)
+                            .map_err(|error| error.to_string())?;
+                        let mut output = resolver::discover_with_session(
+                            &request.registry,
+                            &request.profiles,
+                            &request.games,
+                            &http,
+                            &request.limits,
+                            request.now,
+                            &request.session_headers,
+                            Some(&request.assets),
+                        )
+                        .await;
+                        resolver::probe_health(
+                            &mut output.candidates,
+                            &http,
+                            &request.limits,
+                            &mut output.warnings,
+                        )
+                        .await;
+                        Ok(WarmOutcome {
+                            discovered: output.candidates,
+                            warnings: output.warnings,
+                            pages_fetched: output.pages_fetched,
+                        })
+                    })
+                })
+                .join()
+                .unwrap_or_else(|_| Err("warm discovery thread panicked".into()))
         })
     }
 }
@@ -1944,6 +1955,19 @@ impl App {
         self.refresh_with_notice(status);
     }
 
+    fn save_default_config(&mut self) {
+        match stream_hub_core::config::write_default_config() {
+            Ok(()) => {
+                self.status = "Default configuration written to config file".to_string();
+                self.reload_config_warnings();
+                self.refresh_with_notice("Default config written");
+            }
+            Err(error) => {
+                self.status = format!("Could not write default config: {error}");
+            }
+        }
+    }
+
     fn save_view_mode(&mut self, mode: ViewMode) {
         let status = match apply_view_mode_input(&mut self.config, mode) {
             Ok(status) => status,
@@ -2398,6 +2422,11 @@ impl App {
     }
 
     fn ui_game_detail(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Back to Games").clicked() {
+            self.selected_game_id.clear();
+            self.save_view_mode(ViewMode::List);
+            return;
+        }
         let Some(game) = self
             .games
             .iter()
@@ -2571,6 +2600,10 @@ impl App {
         if controls.warm_now {
             self.start_warm_pass(None, Some("Manual warm requested"));
         }
+        if controls.generate_default_config {
+            self.save_default_config();
+        }
+
         if controls.solve_check {
             self.solve_check();
         }
@@ -2889,6 +2922,37 @@ mod tests {
     #[test]
     fn displays_from_headless_frame_are_empty() {
         assert!(displays_from_frame(&eframe::Frame::_new_kittest()).is_empty());
+    }
+
+    #[test]
+    fn network_warm_runner_runs_from_inside_an_existing_runtime() {
+        let mut registry = AggregatorRegistry::default();
+        registry.aggregators.clear();
+        let request = WarmRequest {
+            registry,
+            profiles: Vec::new(),
+            games: Vec::new(),
+            assets: TeamAssets {
+                teams: BTreeMap::new(),
+                fetched_at: Utc::now(),
+                cache_state: CacheState::Fresh,
+                served_from_cache: false,
+                warnings: Vec::new(),
+            },
+            session_headers: BTreeMap::new(),
+            limits: DiscoveryLimits::default(),
+            now: Utc::now(),
+            timeout: Duration::from_secs(1),
+            config_fingerprint: "config".into(),
+            profile_fingerprint: "profiles".into(),
+            cache_generation: warm_cache::generation(),
+        };
+        let runtime = Runtime::new().expect("runtime");
+        let outcome = runtime
+            .block_on(async { NetworkWarmRunner.run(&request) })
+            .expect("warm run");
+        assert!(outcome.discovered.is_empty());
+        assert_eq!(outcome.pages_fetched, 0);
     }
 
     #[test]

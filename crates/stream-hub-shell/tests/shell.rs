@@ -1642,6 +1642,58 @@ fn game_detail_launch_button_passes_selected_candidate() {
 }
 
 #[test]
+fn back_to_games_returns_to_list_from_detail_view() {
+    let _data = TestDataDir::new();
+    let day = Local::now().date_naive();
+    let game = named_game("back-game", "BAL", "KC", day, 17);
+    let mut fixture =
+        shell_app::test_support::Fixture::new(vec![game.clone()], config::ViewMode::Detail);
+    fixture.selected_game_id = game.game_id.clone();
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+
+    assert_eq!(app.view_mode(), config::ViewMode::Detail);
+    assert_eq!(app.selected_game_id(), game.game_id);
+
+    harness.get_by_label("Back to Games").click();
+    harness.run();
+
+    assert_eq!(app.view_mode(), config::ViewMode::List);
+    assert!(app.selected_game_id().is_empty());
+    assert_eq!(harness.get_all_by_label("Inspect").count(), 1);
+}
+
+#[test]
+fn generate_default_config_button_writes_config_file() {
+    let _data = TestDataDir::new();
+    let day = Local::now().date_naive();
+    let game = named_game("config-game", "BAL", "KC", day, 17);
+    let fixture = shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+
+    let config_path = config::config_path();
+    fs::remove_file(&config_path).unwrap();
+    assert!(!config_path.exists());
+
+    open_settings(&mut harness);
+    harness.run();
+    harness.get_by_label("Generate Default Config").click();
+    harness.run();
+
+    assert!(
+        config_path.exists(),
+        "Generate Default Config did not write {}",
+        config_path.display()
+    );
+    assert!(
+        app.status().contains("Default config written"),
+        "status did not report config write: {}",
+        app.status()
+    );
+}
+
+#[test]
 fn grid_card_callback_receives_clicked_game() {
     use std::cell::RefCell;
     use std::rc::Rc;

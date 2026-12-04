@@ -1,5 +1,7 @@
 # CLAUDE.md
 
+See `AGENTS.md` for agent workflow and project documentation.
+
 ## Testing
 
 Run `cargo test --workspace` before every commit. Integration tests live in `crates/stream-hub-core/tests/`, `crates/stream-hub-cli/tests/`, and `crates/stream-hub-shell/tests/`; shell UI tests use `egui_kittest`.

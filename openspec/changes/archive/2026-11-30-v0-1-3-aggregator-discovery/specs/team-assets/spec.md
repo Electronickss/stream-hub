@@ -21,6 +21,8 @@ The client MUST use team abbreviations, full names, and researched common nickna
 - **WHEN** the resolver loads team aliases
 - **THEN** all 32 NFL teams resolve to their asset record before release
 
+## MODIFIED Requirements
+
 ### Requirement: Deterministic asset fallback
 Every schedule game MUST render team identity even when an asset is missing, unreadable, or still loading, and the client MUST NOT invent asset URLs or bundle stream URLs.
 
