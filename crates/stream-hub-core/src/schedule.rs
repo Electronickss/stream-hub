@@ -9,6 +9,8 @@ use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::diagnostics;
+
 use crate::config::ScheduleConfig;
 
 const NFL_SCHEDULE_URL: &str =
@@ -371,6 +373,10 @@ where
             Duration::from_secs(self.settings.max_staleness_hours.saturating_mul(3600));
         match (response, cached) {
             (Some(response), _) if response.status == 304 => {
+                diagnostics::info(
+                    "schedule",
+                    format!("season {season}: 304 Not Modified, reusing cached games"),
+                );
                 let mut entry = self.read_cache(season).ok_or(ScheduleError::Unavailable)?;
                 entry.fetched_at = Utc::now();
                 entry.etag = response.etag.or(entry.etag);
@@ -385,6 +391,14 @@ where
             }
             (Some(response), _) if response.status == 200 => {
                 let games = parse_nflverse_schedule_for_season(&response.body, season)?;
+                diagnostics::info(
+                    "schedule",
+                    format!(
+                        "season {season}: fetched {} game(s) in {} byte(s)",
+                        games.len(),
+                        response.body.len()
+                    ),
+                );
                 let entry = CacheEntry {
                     fetched_at: Utc::now(),
                     etag: response.etag,
@@ -400,6 +414,12 @@ where
                 })
             }
             (_, Some(entry)) => {
+                if let Some(error) = &request_error {
+                    diagnostics::warn(
+                        "schedule",
+                        format!("season {season}: request failed ({error}), using cached games"),
+                    );
+                }
                 let age = Utc::now()
                     .signed_duration_since(entry.fetched_at)
                     .to_std()
@@ -416,10 +436,19 @@ where
                     served_from_cache: true,
                 })
             }
-            (Some(_), None) => Err(ScheduleError::Status {
-                status: response_status.unwrap_or_default(),
-            }),
-            (None, None) => Err(request_error.unwrap_or(ScheduleError::Unavailable)),
+            (Some(_), None) => {
+                let status = response_status.unwrap_or_default();
+                diagnostics::error(
+                    "schedule",
+                    format!("season {season}: HTTP status {status} with no cache"),
+                );
+                Err(ScheduleError::Status { status })
+            }
+            (None, None) => {
+                let error = request_error.unwrap_or(ScheduleError::Unavailable);
+                diagnostics::error("schedule", format!("season {season}: {error}"));
+                Err(error)
+            }
         }
     }
 }

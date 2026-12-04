@@ -15,6 +15,7 @@ use tokio::runtime::Runtime;
 
 use stream_hub_core::aggregator::{self, AggregatorRegistry};
 use stream_hub_core::config::{self, Config, ViewMode};
+use stream_hub_core::diagnostics;
 use stream_hub_core::discovery::{self, ReqwestDiscoveryHttpClient};
 use stream_hub_core::layout::{
     self, Display, LayoutMode, LayoutRecord, LayoutState, Placement, PlacementStatus, Rect,
@@ -2887,6 +2888,7 @@ impl eframe::App for App {
                 if self.warnings.is_empty() {
                     ui.label("No diagnostics.");
                 }
+                ui.label(format!("Log file: {}", diagnostics::log_path().display()));
             });
         });
     }

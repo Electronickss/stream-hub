@@ -13,6 +13,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::config::ScheduleConfig;
+use crate::diagnostics;
 use crate::schedule::CacheState;
 
 const NFL_TEAMS_URL: &str =
@@ -189,6 +190,11 @@ impl ReqwestTeamAssetsHttpClient {
                 if origin_matches(attempt.url(), &redirect_origins) {
                     attempt.follow()
                 } else {
+                    let host = attempt.url().host_str().unwrap_or("<unknown>");
+                    diagnostics::warn(
+                        "team-assets",
+                        format!("blocked redirect to disallowed host {host}"),
+                    );
                     attempt.stop()
                 }
             }))
@@ -358,6 +364,7 @@ where
             .await;
         match response {
             Ok(response) if response.status == 304 => {
+                diagnostics::info("team-assets", "304 Not Modified, reusing cached dataset");
                 let mut entry = cached.ok_or(TeamAssetsError::CacheUnavailable)?;
                 if let Some(etag) = response.etag {
                     entry.etag = Some(etag);
@@ -381,11 +388,22 @@ where
                     teams,
                 };
                 if let Err(error) = self.write_cache(&entry) {
+                    diagnostics::warn("team-assets", format!("could not write cache: {error}"));
                     warnings.push(format!("could not write team asset cache: {error}"));
                 }
+                diagnostics::info(
+                    "team-assets",
+                    format!(
+                        "parsed {} row(s), serving {} team(s) ({} byte dataset)",
+                        rows.len(),
+                        entry.teams.len(),
+                        response.body.len()
+                    ),
+                );
                 Ok(self.snapshot(entry, false, warnings))
             }
             Err(error) => {
+                diagnostics::warn("team-assets", format!("dataset fetch failed: {error}"));
                 warnings.push(format!("team assets unavailable: {error}"));
                 if let Some(entry) = cached {
                     warnings.push("using last good team asset cache".to_owned());
@@ -550,6 +568,10 @@ where
             return (None, Vec::new());
         };
         if !is_allowed_asset_host(url) {
+            diagnostics::warn(
+                "team-assets",
+                format!("ignoring disallowed image host for {abbreviation} {kind}"),
+            );
             return (
                 None,
                 vec![format!(
@@ -560,6 +582,10 @@ where
         let response = match self.http.get(url, None, None, MAX_IMAGE_BYTES).await {
             Ok(response) => response,
             Err(error) => {
+                diagnostics::warn(
+                    "team-assets",
+                    format!("could not fetch {abbreviation} {kind}: {error}"),
+                );
                 return (
                     None,
                     vec![format!("could not cache {abbreviation} {kind}: {error}")],

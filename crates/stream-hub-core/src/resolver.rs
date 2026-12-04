@@ -13,6 +13,7 @@ use url::form_urlencoded;
 
 use crate::aggregator::{AggregatorEntry, AggregatorRegistry};
 use crate::config::PlayerCommand;
+use crate::diagnostics;
 use crate::discovery::{
     DiscoveryHttpClient, FetchError, FetchHeader, FetchHeaderName, FetchRequest, FetchResponse,
     HealthOutcome, MAX_RESPONSE_BYTES, accepted_mime, hosts_match, is_healthy_response,
@@ -887,22 +888,39 @@ where
                 .unsupported_reason()
                 .map(|reason| reason.as_str().to_owned())
                 .unwrap_or_else(|| "site is unsupported".to_owned());
+            diagnostics::warn(
+                "discovery",
+                format!("aggregator {} skipped: {reason}", entry.id),
+            );
             output
                 .warnings
                 .push(format!("aggregator {} skipped: {reason}", entry.id));
             continue;
         }
         if !is_allowed_fetch_url(&entry.url, entry, &profile) {
+            diagnostics::warn(
+                "discovery",
+                format!(
+                    "aggregator {} landing URL is not an allowed first-party fetch target",
+                    entry.id
+                ),
+            );
             output.warnings.push(format!(
                 "aggregator {} landing URL is not an allowed first-party fetch target",
                 entry.id
             ));
             continue;
         }
+        let pages_before = output.pages_fetched;
+        let candidates_before = output.candidates.len();
         let session_header = session_headers.get(&entry.id).map(String::as_str);
         let launch_headers = match headers_for(entry, &profile, session_header) {
             Ok(headers) => headers,
             Err(error) => {
+                diagnostics::warn(
+                    "discovery",
+                    format!("aggregator {} launch headers invalid: {error}", entry.id),
+                );
                 output.warnings.push(format!(
                     "aggregator {} launch headers invalid: {error}",
                     entry.id
@@ -917,6 +935,10 @@ where
         let response = match bounded_fetch(http, &landing, limits).await {
             Ok(response) => response,
             Err(error) => {
+                diagnostics::warn(
+                    "discovery",
+                    format!("aggregator {} landing page failed: {error}", entry.id),
+                );
                 output.warnings.push(format!(
                     "aggregator {} landing page failed: {error}",
                     entry.id
@@ -936,6 +958,16 @@ where
             assets,
             limits.stage_one_per_aggregator,
         );
+        let stage_one_count = stage_one.len();
+        diagnostics::info(
+            "discovery",
+            format!(
+                "aggregator {} landing fetched ({} byte(s)), {} stage-one link(s)",
+                entry.id,
+                response.body.len(),
+                stage_one_count
+            ),
+        );
         let mut stage_two_count = 0;
         for link in stage_one {
             if stage_two_count >= limits.stage_two_per_aggregator
@@ -950,6 +982,10 @@ where
             let page = match bounded_fetch(http, &request, limits).await {
                 Ok(page) => page,
                 Err(error) => {
+                    diagnostics::warn(
+                        "discovery",
+                        format!("aggregator {} stage-two page failed: {error}", entry.id),
+                    );
                     output.warnings.push(format!(
                         "aggregator {} stage-two page failed: {error}",
                         entry.id
@@ -987,6 +1023,15 @@ where
                 output.candidates.push(candidate);
             }
         }
+        diagnostics::info(
+            "discovery",
+            format!(
+                "aggregator {} done: {} page(s), {} new candidate(s)",
+                entry.id,
+                output.pages_fetched - pages_before,
+                output.candidates.len() - candidates_before
+            ),
+        );
     }
     output.candidates = dedupe_candidates(output.candidates);
     rank_discovered(&mut output.candidates);
