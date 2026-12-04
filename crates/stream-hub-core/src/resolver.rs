@@ -251,6 +251,8 @@ impl DiscoveredCandidate {
             discovered_at: self.discovered_at,
             reason,
             playable: true,
+            over_under: None,
+            total: None,
         }
     }
 }

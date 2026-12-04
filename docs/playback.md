@@ -44,6 +44,31 @@ The native shell is game-first:
 
 End users never choose a raw stream URL.
 
+## Dropping .app into Applications folder
+
+Users can drop their preferred media player `.app` bundle into `/Applications/` (or any folder in the system `$PATH`) and it will be auto-detected by player name when configuring the config.yaml `player.commands.*` entries. The config ships with defaults for `vlc`, `mpv`, and `browser` commands, but any `.app` placed in a $PATH-resolvable location will appear as an option.
+
+Configuration example:
+
+```yaml
+player:
+  preferred: vlc
+  commands:
+    vlc:
+      program: vlc
+      args:
+      - '{url}'
+    mpv:
+      program: mpv
+      args:
+      - --force-window=yes
+      - '{url}'
+    browser:
+      program: open
+      args:
+      - '{url}'
+```
+
 ## Regression coverage
 
 - `build_command_passes_url_byte_for_byte`

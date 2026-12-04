@@ -84,7 +84,6 @@ pub struct StreamEntry {
     pub home: Option<String>,
     #[serde(default)]
     pub away: Option<String>,
-    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub label: Option<String>,
@@ -92,6 +91,10 @@ pub struct StreamEntry {
     pub priority: i32,
     #[serde(default)]
     pub player: Option<String>,
+    #[serde(default)]
+    pub over_under: Option<String>,
+    #[serde(default)]
+    pub total: Option<String>,
 }
 
 fn default_league() -> String {
@@ -146,6 +149,8 @@ pub struct Candidate {
     pub discovered_at: Option<DateTime<Utc>>,
     pub reason: String,
     pub playable: bool,
+    pub over_under: Option<String>,
+    pub total: Option<String>,
 }
 
 impl Candidate {
@@ -333,6 +338,8 @@ fn validate_file(
                         .player
                         .clone()
                         .or_else(|| file.defaults.player.clone()),
+                    over_under: entry.over_under.clone(),
+                    total: entry.total.clone(),
                     origin: CandidateOrigin::Manual,
                     health,
                     human_pass: false,

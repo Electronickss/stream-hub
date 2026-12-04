@@ -628,10 +628,17 @@ pub fn detail_view_lines(game: &schedule::Game, candidates: &[Candidate]) -> Vec
         format!("Away: {}", game.away_team),
     ];
     for candidate in candidates {
-        lines.push(format!(
+        let mut candidate_line = format!(
             "{}: {} ({:?})",
             candidate.label, candidate.reason, candidate.health
-        ));
+        );
+        if let Some(over_under) = &candidate.over_under {
+            candidate_line.push_str(&format!(" Over/Under: {}", over_under));
+        }
+        if let Some(total) = &candidate.total {
+            candidate_line.push_str(&format!(" Total: {}", total));
+        }
+        lines.push(candidate_line);
     }
     lines
 }

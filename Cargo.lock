@@ -4040,7 +4040,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stream-hub-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "stream-hub-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4075,21 +4075,21 @@ dependencies = [
 
 [[package]]
 name = "stream-hub-linux"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "stream-hub-shell",
 ]
 
 [[package]]
 name = "stream-hub-macos"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "stream-hub-shell",
 ]
 
 [[package]]
 name = "stream-hub-shell"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "eframe",
@@ -4112,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "stream-hub-windows"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "stream-hub-shell",
 ]

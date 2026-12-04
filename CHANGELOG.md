@@ -39,3 +39,11 @@
 ### Fixed
 - Session headers are now scoped per aggregator and host, and cookies are no longer passed through player arguments.
 - Discovery redirects, stage-two links, embeds, health probes, and playback now reject private network targets and avoid sending session headers to off-host URLs.
+
+## [0.1.11.0] - 2026-12-04
+
+### Added
+- Over/Under and Total lines displayed in game detail view for stream candidates
+- Monitor names displayed in display selection combo box
+- .app bundles in /Applications/ auto-detected as player options
+- Football icon added to app native window's title bar

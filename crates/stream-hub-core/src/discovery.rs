@@ -581,6 +581,8 @@ where
                 discovered_at: Some(Utc::now()),
                 reason,
                 playable: is_playable_url(url.as_str()),
+                over_under: None,
+                total: None,
             });
         }
     }
