@@ -32,3 +32,20 @@ The client MUST load stream sources from a YAML file at a user-configurable path
 #### Scenario: Cancel does nothing
 - **WHEN** the user cancels the file chooser
 - **THEN** the configured path and candidate list remain unchanged
+
+## ADDED Requirements
+
+### Requirement: Empty discovery diagnostics
+When no stream candidates are discovered for scheduled games, the client MUST explain why in the Diagnostics panel instead of silently showing only an empty game detail.
+
+#### Scenario: No enabled aggregators
+- **WHEN** no aggregators are enabled
+- **THEN** Diagnostics reports that no aggregators are enabled
+
+#### Scenario: No pages fetched
+- **WHEN** aggregators are enabled and games are scheduled but discovery fetched no pages
+- **THEN** Diagnostics reports that no pages were fetched and suggests checking the network and session cookie
+
+#### Scenario: Pages fetched but no candidates
+- **WHEN** discovery fetched one or more pages but found no candidates for the scheduled games
+- **THEN** Diagnostics reports how many pages were fetched without candidates

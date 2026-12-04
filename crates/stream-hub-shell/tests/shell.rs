@@ -120,6 +120,23 @@ mod shell_app {
         }
 
         #[derive(Clone, Default)]
+        pub struct TestConfigSaver {
+            path: Arc<Mutex<Option<PathBuf>>>,
+        }
+
+        impl TestConfigSaver {
+            pub fn set_path(&self, path: Option<PathBuf>) {
+                *self.path.lock().unwrap() = path;
+            }
+        }
+
+        impl DefaultConfigSaver for TestConfigSaver {
+            fn save_path(&self, _suggested: &Path) -> Option<PathBuf> {
+                self.path.lock().unwrap().clone()
+            }
+        }
+
+        #[derive(Clone, Default)]
         pub struct TestUrlOpener {
             urls: Arc<Mutex<Vec<String>>>,
             error: Arc<Mutex<Option<String>>>,
@@ -214,6 +231,7 @@ mod shell_app {
         pub struct TestServices {
             pub launcher: TestLauncher,
             pub chooser: TestChooser,
+            pub config_saver: TestConfigSaver,
             pub url_opener: TestUrlOpener,
             pub warm_runner: TestWarmRunner,
             pub clock: TestClock,
@@ -328,6 +346,7 @@ mod shell_app {
             let now = services.clock.now();
             let launcher: Arc<dyn PlayerLauncher> = Arc::new(services.launcher.clone());
             let source_chooser: Arc<dyn SourceFileChooser> = Arc::new(services.chooser.clone());
+            let config_saver: Arc<dyn DefaultConfigSaver> = Arc::new(services.config_saver.clone());
             let url_opener: Arc<dyn UrlOpener> = Arc::new(services.url_opener.clone());
             let warm_runner: Arc<dyn WarmDiscoveryRunner> = Arc::new(services.warm_runner.clone());
             App {
@@ -358,6 +377,7 @@ mod shell_app {
                 refresh_notice: None,
                 clock,
                 source_chooser,
+                config_saver,
                 url_opener,
                 warm_runner,
                 session_store,
@@ -1664,16 +1684,19 @@ fn back_to_games_returns_to_list_from_detail_view() {
 }
 
 #[test]
-fn generate_default_config_button_writes_config_file() {
+fn generate_default_config_button_writes_chosen_file() {
     let _data = TestDataDir::new();
     let day = Local::now().date_naive();
     let game = named_game("config-game", "BAL", "KC", day, 17);
+    let config_path = config::config_path();
+    fs::remove_file(&config_path).ok();
     let fixture = shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List);
+    fixture
+        .services
+        .config_saver
+        .set_path(Some(config_path.clone()));
     let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
     harness.run();
-
-    let config_path = config::config_path();
-    fs::remove_file(&config_path).unwrap();
     assert!(!config_path.exists());
 
     open_settings(&mut harness);
@@ -1686,9 +1709,38 @@ fn generate_default_config_button_writes_config_file() {
         "Generate Default Config did not write {}",
         config_path.display()
     );
+    let written = fs::read_to_string(&config_path).unwrap();
     assert!(
-        app.status().contains("Default config written"),
-        "status did not report config write: {}",
+        written.contains("version: 1"),
+        "written config missing version: {written}"
+    );
+    assert!(
+        app.status().contains("Default configuration written to"),
+        "status did not report config write path: {}",
+        app.status()
+    );
+}
+
+#[test]
+fn generate_default_config_cancel_writes_nothing() {
+    let _data = TestDataDir::new();
+    let day = Local::now().date_naive();
+    let game = named_game("config-cancel-game", "BAL", "KC", day, 17);
+    let config_path = config::config_path();
+    fs::remove_file(&config_path).ok();
+    let fixture = shell_app::test_support::Fixture::new(vec![game], config::ViewMode::List);
+    let (mut harness, app) = harness_for_app(fixture, egui::vec2(1200.0, 1000.0));
+    harness.run();
+
+    open_settings(&mut harness);
+    harness.run();
+    harness.get_by_label("Generate Default Config").click();
+    harness.run();
+
+    assert!(!config_path.exists());
+    assert!(
+        app.status().contains("cancelled"),
+        "status did not report cancellation: {}",
         app.status()
     );
 }
