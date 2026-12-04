@@ -276,12 +276,24 @@ pub fn ensure_state_dirs() -> Result<(), ConfigError> {
 
 pub fn write_default_config() -> Result<(), ConfigError> {
     ensure_state_dirs()?;
-    let path = config_path();
+    write_default_config_to(&config_path())
+}
+
+pub fn write_default_config_to(path: &Path) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
     let body = serde_yaml::to_string(&Config::default()).map_err(|source| ConfigError::Parse {
-        path: path.clone(),
+        path: path.to_path_buf(),
         source,
     })?;
-    fs::write(&path, body).map_err(|source| ConfigError::Write { path, source })
+    fs::write(path, body).map_err(|source| ConfigError::Write {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn section<'a>(

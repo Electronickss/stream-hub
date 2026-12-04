@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::c_void;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -100,6 +100,94 @@ impl SourceFileChooser for NativeSourceFileChooser {
             .args(["--file-selection", "--title=Choose YAML source"])
             .output()
             .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let chosen = String::from_utf8(output.stdout).ok()?;
+        let chosen = chosen.trim();
+        (!chosen.is_empty()).then(|| PathBuf::from(chosen))
+    }
+}
+
+pub trait DefaultConfigSaver: Send + Sync {
+    fn save_path(&self, suggested: &Path) -> Option<PathBuf>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopDefaultConfigSaver;
+
+impl DefaultConfigSaver for NoopDefaultConfigSaver {
+    fn save_path(&self, _suggested: &Path) -> Option<PathBuf> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeDefaultConfigSaver;
+
+#[cfg(target_os = "macos")]
+fn apple_script_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(target_os = "windows")]
+fn powershell_escape(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+impl DefaultConfigSaver for NativeDefaultConfigSaver {
+    fn save_path(&self, suggested: &Path) -> Option<PathBuf> {
+        let file_name = suggested
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.yaml".to_owned());
+        let directory = suggested
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        #[cfg(target_os = "macos")]
+        let output = {
+            let script = format!(
+                "POSIX path of (choose file name with prompt \"Save default config\" default name \"{}\" default location (POSIX file \"{}\"))",
+                apple_script_escape(&file_name),
+                apple_script_escape(&directory),
+            );
+            ProcessCommand::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .output()
+                .ok()?
+        };
+        #[cfg(target_os = "windows")]
+        let output = {
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Filter = 'YAML|*.yaml;*.yml'; $d.FileName = '{}'; $d.InitialDirectory = '{}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
+                powershell_escape(&file_name),
+                powershell_escape(&directory),
+            );
+            ProcessCommand::new("powershell")
+                .args(["-NoProfile", "-Command", script.as_str()])
+                .output()
+                .ok()?
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let output = {
+            let full_path = if directory.is_empty() {
+                file_name.clone()
+            } else {
+                format!("{directory}/{file_name}")
+            };
+            ProcessCommand::new("zenity")
+                .arg("--file-selection")
+                .arg("--save")
+                .arg("--confirm-overwrite")
+                .arg("--title=Save default config")
+                .arg(format!("--filename={full_path}"))
+                .output()
+                .ok()?
+        };
+
         if !output.status.success() {
             return None;
         }
@@ -1372,6 +1460,7 @@ struct App {
     refresh_notice: Option<String>,
     clock: Arc<dyn Clock>,
     source_chooser: Arc<dyn SourceFileChooser>,
+    config_saver: Arc<dyn DefaultConfigSaver>,
     url_opener: Arc<dyn UrlOpener>,
     warm_runner: Arc<dyn WarmDiscoveryRunner>,
     session_store: Arc<SessionStore>,
@@ -1446,6 +1535,7 @@ impl App {
         let launcher: Arc<dyn PlayerLauncher> = Arc::new(CorePlayerLauncher::new(&config.player));
         let url_opener: Arc<dyn UrlOpener> = Arc::new(BrowserUrlOpener::new(&config.player));
         let source_chooser: Arc<dyn SourceFileChooser> = Arc::new(NativeSourceFileChooser);
+        let config_saver: Arc<dyn DefaultConfigSaver> = Arc::new(NativeDefaultConfigSaver);
         let warm_runner: Arc<dyn WarmDiscoveryRunner> = Arc::new(NetworkWarmRunner);
         let mut app = Self {
             runtime,
@@ -1475,6 +1565,7 @@ impl App {
             refresh_notice: None,
             clock,
             source_chooser,
+            config_saver,
             url_opener,
             warm_runner,
             session_store,
@@ -1956,11 +2047,19 @@ impl App {
     }
 
     fn save_default_config(&mut self) {
-        match stream_hub_core::config::write_default_config() {
+        let suggested = config::config_path();
+        let Some(path) = self.config_saver.save_path(&suggested) else {
+            self.status = "Default config generation cancelled.".to_string();
+            return;
+        };
+        match config::write_default_config_to(&path) {
             Ok(()) => {
-                self.status = "Default configuration written to config file".to_string();
-                self.reload_config_warnings();
-                self.refresh_with_notice("Default config written");
+                let message = format!("Default configuration written to {}", path.display());
+                self.status = message.clone();
+                if path == suggested {
+                    self.reload_config_warnings();
+                    self.refresh_with_notice(message);
+                }
             }
             Err(error) => {
                 self.status = format!("Could not write default config: {error}");
@@ -2808,6 +2907,28 @@ pub struct LoadedData {
     pub assets: TeamAssets,
 }
 
+fn discovery_warnings(
+    enabled_aggregators: usize,
+    scheduled_games: bool,
+    pages_fetched: usize,
+    discovered: usize,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if enabled_aggregators == 0 {
+        warnings
+            .push("no aggregators are enabled; enable one in Settings to discover streams".into());
+    } else if scheduled_games && pages_fetched == 0 {
+        warnings.push(format!(
+            "discovery fetched no pages from {enabled_aggregators} enabled aggregator(s); check your network and session cookie"
+        ));
+    } else if scheduled_games && discovered == 0 {
+        warnings.push(format!(
+            "discovery fetched {pages_fetched} page(s) but found no stream candidates for the scheduled games"
+        ));
+    }
+    warnings
+}
+
 pub async fn load_data_with_services(
     config: &Config,
     runner: &dyn WarmDiscoveryRunner,
@@ -2856,6 +2977,7 @@ pub async fn load_data_with_services(
     };
     let registry = AggregatorRegistry::load(&config::config_dir())
         .unwrap_or_else(|_| AggregatorRegistry::seed());
+    let enabled_aggregators = registry.enabled().count();
     let profiles = site_profile::built_in_profiles();
     let config_fingerprint = registry.fingerprint();
     let profile_fingerprint = site_profile::profiles_fingerprint(&profiles);
@@ -2885,6 +3007,12 @@ pub async fn load_data_with_services(
             warnings.push(format!("warm cache could not be written: {error}"));
         }
     }
+    warnings.extend(discovery_warnings(
+        enabled_aggregators,
+        !snapshot.games.is_empty(),
+        outcome.pages_fetched,
+        outcome.discovered.len(),
+    ));
     let mut candidates = discovered_to_candidates(&outcome.discovered, &snapshot.games);
     if let Some(path) = &config.source.path {
         if path.exists() {
@@ -2972,5 +3100,38 @@ mod tests {
         assert!(second.iter().any(|w| w.contains("config.yaml")));
         assert!(second.iter().any(|w| w.contains("new.yaml")));
         assert!(!second.iter().any(|w| w.contains("old.yaml")));
+    }
+
+    #[test]
+    fn discovery_warnings_flags_no_enabled_aggregators() {
+        let warnings = discovery_warnings(0, true, 0, 0);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("no aggregators are enabled"));
+    }
+
+    #[test]
+    fn discovery_warnings_flags_zero_pages_with_enabled_aggregators() {
+        let warnings = discovery_warnings(2, true, 0, 0);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("fetched no pages"));
+        assert!(warnings[0].contains("2 enabled aggregator"));
+    }
+
+    #[test]
+    fn discovery_warnings_flags_pages_without_candidates() {
+        let warnings = discovery_warnings(2, true, 3, 0);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("fetched 3 page(s)"));
+        assert!(warnings[0].contains("found no stream candidates"));
+    }
+
+    #[test]
+    fn discovery_warnings_is_quiet_when_candidates_found() {
+        assert!(discovery_warnings(2, true, 3, 4).is_empty());
+    }
+
+    #[test]
+    fn discovery_warnings_is_quiet_without_scheduled_games() {
+        assert!(discovery_warnings(2, false, 0, 0).is_empty());
     }
 }
