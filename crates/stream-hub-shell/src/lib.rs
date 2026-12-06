@@ -14,7 +14,7 @@ use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use tokio::runtime::Runtime;
 
 use stream_hub_core::aggregator::{self, AggregatorRegistry};
-use stream_hub_core::config::{self, Config, ViewMode};
+use stream_hub_core::config::{self, Config, LeagueFilter, ViewMode};
 use stream_hub_core::diagnostics;
 use stream_hub_core::discovery::{self, ReqwestDiscoveryHttpClient};
 use stream_hub_core::layout::{
@@ -26,7 +26,7 @@ use stream_hub_core::playback::{self, LaunchRequest, LaunchedPlayer, PlayerManag
 use stream_hub_core::reports;
 use stream_hub_core::resolver::{self, DiscoveredCandidate, DiscoveryLimits, EventKind};
 use stream_hub_core::schedule::{
-    self, CacheState, Game, ReqwestScheduleHttpClient, ScheduleProvider, ScheduleSnapshot,
+    self, CacheState, Game, ReqwestScheduleHttpClient, ScheduleSnapshot,
 };
 use stream_hub_core::session::{self, SessionKey, SessionStore};
 use stream_hub_core::site_profile::{self, SiteProfile};
@@ -560,6 +560,14 @@ pub fn apply_lookahead_input(config: &mut Config, input: &str) -> Result<String,
     Ok(format!("Lookahead saved: {days} days"))
 }
 
+pub fn apply_league_filter(config: &mut Config, filter: LeagueFilter) -> Result<String, String> {
+    let mut updated = config.clone();
+    updated.schedule.league_filter = filter;
+    config::save(&updated).map_err(|error| error.to_string())?;
+    *config = updated;
+    Ok(format!("League filter saved: {}", filter.as_str()))
+}
+
 pub fn apply_view_mode_input(config: &mut Config, mode: ViewMode) -> Result<String, String> {
     let mut updated = config.clone();
     updated.view.mode = mode;
@@ -693,6 +701,7 @@ pub fn settings_option_labels() -> Vec<&'static str> {
         "Settings",
         "Source file",
         "Lookahead days",
+        "League filter",
         "Default view mode",
         "Team assets",
         "Warm now",
@@ -746,6 +755,7 @@ pub struct SessionPanelState {
 pub struct SettingsControlState {
     pub source_path_input: String,
     pub lookahead_input: String,
+    pub league_filter: LeagueFilter,
     pub view_mode: ViewMode,
     pub assets_enabled: bool,
     pub choose_source: bool,
@@ -760,6 +770,7 @@ pub struct SettingsControlState {
     pub save_session: bool,
     pub delete_session: bool,
     pub pending_mode: Option<ViewMode>,
+    pub pending_league: Option<LeagueFilter>,
     pub pending_assets: Option<bool>,
     pub session: SessionPanelState,
 }
@@ -769,6 +780,7 @@ impl Default for SettingsControlState {
         Self {
             source_path_input: String::new(),
             lookahead_input: "7".into(),
+            league_filter: LeagueFilter::Both,
             view_mode: ViewMode::List,
             assets_enabled: true,
             choose_source: false,
@@ -783,6 +795,7 @@ impl Default for SettingsControlState {
             save_session: false,
             delete_session: false,
             pending_mode: None,
+            pending_league: None,
             pending_assets: None,
             session: SessionPanelState::default(),
         }
@@ -898,6 +911,21 @@ pub fn render_settings_controls_with(
             state.apply_lookahead = ui.button("Apply lookahead").clicked();
         });
         ui.label("Accepted range: 1 to 30 days, using local dates.");
+        ui.horizontal(|ui| {
+            ui.label("League filter:");
+            for (filter, label) in [
+                (LeagueFilter::Nfl, "NFL"),
+                (LeagueFilter::Cfb, "CFB"),
+                (LeagueFilter::Both, "Both"),
+            ] {
+                if ui
+                    .radio_value(&mut state.league_filter, filter, label)
+                    .clicked()
+                {
+                    state.pending_league = Some(filter);
+                }
+            }
+        });
         ui.horizontal(|ui| {
             ui.label("Default view mode:");
             for (mode, label) in [
@@ -2054,6 +2082,18 @@ impl App {
         self.refresh_with_notice(status);
     }
 
+    fn save_league_filter(&mut self, filter: LeagueFilter) {
+        let status = match apply_league_filter(&mut self.config, filter) {
+            Ok(status) => status,
+            Err(error) => {
+                self.status = format!("Could not save league filter: {error}");
+                return;
+            }
+        };
+        self.reload_config_warnings();
+        self.refresh_with_notice(status);
+    }
+
     fn save_default_config(&mut self) {
         let suggested = config::config_path();
         let Some(path) = self.config_saver.save_path(&suggested) else {
@@ -2655,6 +2695,7 @@ impl App {
         let mut controls = SettingsControlState {
             source_path_input: self.source_path_input.clone(),
             lookahead_input: self.lookahead_input.clone(),
+            league_filter: self.config.schedule.league_filter,
             view_mode: self.view_mode,
             assets_enabled: self.config.assets.enabled,
             session: SessionPanelState {
@@ -2694,6 +2735,9 @@ impl App {
         }
         if controls.apply_lookahead {
             self.save_lookahead();
+        }
+        if let Some(filter) = controls.pending_league {
+            self.save_league_filter(filter);
         }
         if let Some(mode) = controls.pending_mode {
             self.save_view_mode(mode);
@@ -2947,20 +2991,31 @@ pub async fn load_data_with_services(
 ) -> Result<LoadedData, String> {
     let now = clock.now();
     let season = now.year() as u16;
-    let http = ReqwestScheduleHttpClient::new(std::time::Duration::from_secs(
-        config.schedule.timeout_seconds,
-    ))
+    let timeout = std::time::Duration::from_secs(config.schedule.timeout_seconds);
+    let league = schedule::fetch_league_schedule_lazy(
+        config.schedule.league_filter,
+        season,
+        || {
+            let http = ReqwestScheduleHttpClient::new(timeout)?;
+            Ok(schedule::NflScheduleProvider::with_defaults(
+                http,
+                config::cache_dir(),
+                config.schedule.clone(),
+            ))
+        },
+        || {
+            let http = ReqwestScheduleHttpClient::new(timeout)?;
+            Ok(schedule::CfbScheduleProvider::with_defaults(
+                http,
+                config::cache_dir(),
+                config.schedule.clone(),
+            ))
+        },
+    )
+    .await
     .map_err(|error| error.to_string())?;
-    let provider = schedule::NflScheduleProvider::with_defaults(
-        http,
-        config::cache_dir(),
-        config.schedule.clone(),
-    );
-    let snapshot = provider
-        .fetch_season(season)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut warnings = Vec::new();
+    let snapshot = league.snapshot;
+    let mut warnings = league.warnings;
     if let Err(error) = stream_hub_core::research_targets::load_or_seed(&config::config_dir()) {
         warnings.push(format!(
             "research target config could not be seeded: {error}"

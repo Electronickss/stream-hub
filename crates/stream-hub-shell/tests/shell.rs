@@ -730,6 +730,8 @@ fn redzone_control_requires_window_and_healthy_candidate() {
         discovered_at: None,
         reason: "discovered RedZone".into(),
         playable: true,
+        over_under: None,
+        total: None,
     };
     let sunday = Utc.with_ymd_and_hms(2024, 9, 8, 18, 0, 0).unwrap();
     let monday = Utc.with_ymd_and_hms(2024, 9, 9, 18, 0, 0).unwrap();
@@ -820,6 +822,8 @@ fn test_candidate(game_id: &str, order: usize, reason: &str) -> Candidate {
         discovered_at: None,
         reason: reason.into(),
         playable: true,
+        over_under: None,
+        total: None,
     }
 }
 
@@ -1048,10 +1052,11 @@ fn corrupt_view_mode_falls_back_to_list() {
 #[test]
 fn settings_section_exposes_all_options() {
     let labels = stream_hub_shell::settings_option_labels();
-    assert_eq!(labels.len(), 7);
+    assert_eq!(labels.len(), 8);
     assert!(labels.contains(&"Settings"));
     assert!(labels.contains(&"Source file"));
     assert!(labels.contains(&"Lookahead days"));
+    assert!(labels.contains(&"League filter"));
     assert!(labels.contains(&"Default view mode"));
     assert!(labels.contains(&"Team assets"));
     assert!(labels.contains(&"Warm now"));
@@ -1284,6 +1289,47 @@ fn lookahead_control_rejects_out_of_range() {
 }
 
 #[test]
+fn league_filter_control_persists() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
+    config::write_default_config().unwrap();
+    let (mut current, _) = config::load().unwrap();
+    assert_eq!(current.schedule.league_filter, config::LeagueFilter::Both);
+    let status =
+        stream_hub_shell::apply_league_filter(&mut current, config::LeagueFilter::Cfb).unwrap();
+    let (reloaded, _) = config::load().unwrap();
+    unsafe { std::env::remove_var("STREAM_HUB_DATA_DIR") };
+    assert!(status.contains("cfb"));
+    assert_eq!(current.schedule.league_filter, config::LeagueFilter::Cfb);
+    assert_eq!(reloaded.schedule.league_filter, config::LeagueFilter::Cfb);
+}
+
+#[test]
+fn league_filter_radio_sets_pending_selection() {
+    let state = std::sync::Arc::new(Mutex::new(stream_hub_shell::SettingsControlState::default()));
+    let ui_state = std::sync::Arc::clone(&state);
+    let mut harness = Harness::new_ui(move |ui| {
+        let mut state = ui_state.lock().unwrap_or_else(|error| error.into_inner());
+        stream_hub_shell::render_settings_controls(ui, &mut state);
+    });
+    harness.run();
+    harness.get_by_label("Settings").click();
+    harness.run();
+    assert_eq!(
+        state.lock().unwrap().league_filter,
+        config::LeagueFilter::Both
+    );
+    harness.get_by_label("CFB").click();
+    harness.run();
+    let state = state.lock().unwrap_or_else(|error| error.into_inner());
+    assert_eq!(state.league_filter, config::LeagueFilter::Cfb);
+    assert_eq!(state.pending_league, Some(config::LeagueFilter::Cfb));
+}
+
+#[test]
 fn all_controls_reachable_by_keyboard() {
     let mut state = stream_hub_shell::SettingsControlState::default();
     let mut harness = Harness::new_ui(move |ui| {
@@ -1297,7 +1343,7 @@ fn all_controls_reachable_by_keyboard() {
     harness.get_by_label("Settings").click();
     harness.run();
     let mut focused_labels = Vec::new();
-    for _ in 0..30 {
+    for _ in 0..40 {
         harness.key_press(egui::Key::Tab);
         harness.run();
         if let Some(node) = harness.get_all_by(|node| node.is_focused()).next()
@@ -1309,6 +1355,9 @@ fn all_controls_reachable_by_keyboard() {
     for expected in [
         "Source file:",
         "Lookahead days:",
+        "NFL",
+        "CFB",
+        "Both",
         "List",
         "Detail",
         "Grid",
