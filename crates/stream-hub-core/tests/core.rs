@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,11 +9,14 @@ use std::time::Duration as StdDuration;
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use chrono_tz::America::Chicago;
 use chrono_tz::US::Pacific;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use stream_hub_core::aggregator::{
     self, AggregatorError, AggregatorKind, AggregatorRegistry, UnsupportedReason,
 };
 use stream_hub_core::config::{
-    self, Config, ConfigError, PlayerCommand, PlayerConfig, ScheduleConfig, SourceConfig, ViewMode,
+    self, Config, ConfigError, LeagueFilter, PlayerCommand, PlayerConfig, ScheduleConfig,
+    SourceConfig, ViewMode,
 };
 use stream_hub_core::discovery::{
     self, DiscoveryHttpClient, DiscoveryHttpResponse, FetchError, FetchHeader, FetchHeaderName,
@@ -29,8 +33,8 @@ use stream_hub_core::resolver::{
     EventKind, LaunchContract, LaunchHeader, RankReason,
 };
 use stream_hub_core::schedule::{
-    self, CacheState, NflScheduleProvider, ReqwestScheduleHttpClient, ScheduleError,
-    ScheduleProvider,
+    self, CacheState, CfbScheduleProvider, NflScheduleProvider, ReqwestScheduleHttpClient,
+    ScheduleError, ScheduleHttpClient, ScheduleHttpResponse, ScheduleProvider,
 };
 use stream_hub_core::session::{self, SessionError, SessionKey, SessionStore};
 use stream_hub_core::site_profile::{self, SiteVerdict};
@@ -96,11 +100,106 @@ async fn spawn_server(
 fn schedule_settings() -> ScheduleConfig {
     ScheduleConfig {
         lookahead_days: 7,
+        league_filter: LeagueFilter::Both,
         max_staleness_hours: 48,
         timeout_seconds: 5,
         max_response_bytes: 16 * 1024 * 1024,
     }
 }
+
+fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn http_response_bytes(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+async fn spawn_byte_server(
+    connections: usize,
+    responder: impl Fn(String) -> Vec<u8> + Send + Sync + 'static,
+) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        for _ in 0..connections {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            let response = responder(request);
+            socket.write_all(&response).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+    (format!("http://{address}/cfb-schedule.csv.gz"), handle)
+}
+
+#[derive(Clone)]
+struct FakeScheduleClient {
+    responses: Arc<Mutex<VecDeque<Result<ScheduleHttpResponse, ScheduleError>>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeScheduleClient {
+    fn new(responses: Vec<Result<ScheduleHttpResponse, ScheduleError>>) -> Self {
+        Self {
+            responses: Arc::new(Mutex::new(responses.into())),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl ScheduleHttpClient for FakeScheduleClient {
+    async fn get(
+        &self,
+        url: &str,
+        _etag: Option<&str>,
+        _last_modified: Option<&str>,
+        _max_bytes: u64,
+    ) -> Result<ScheduleHttpResponse, ScheduleError> {
+        self.calls.lock().unwrap().push(url.to_owned());
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Err(ScheduleError::Unavailable))
+    }
+}
+
+fn schedule_body(body: &str) -> Result<ScheduleHttpResponse, ScheduleError> {
+    Ok(ScheduleHttpResponse {
+        status: 200,
+        body: body.as_bytes().to_vec(),
+        etag: None,
+        last_modified: None,
+    })
+}
+
+const NFL_CSV: &str = "game_id,season,game_type,week,gameday,gametime,home_team,away_team\n2026_01_KC_BAL,2026,REG,1,2026-09-10,20:20,KC,BAL\n";
+const CFB_CSV: &str = "game_id,season,week,season_type,start_date,home_team,home_abbreviation,away_team,away_abbreviation\n401,2026,1,regular,2026-09-05T16:00:00.000Z,Alabama,ALA,East Carolina,ECU\n";
 
 type AssetCall = (String, Option<String>, Option<String>);
 
@@ -397,6 +496,507 @@ async fn oversized_response_is_bounded() {
 }
 
 #[test]
+fn cfb_fixture_maps_release_columns() {
+    let games = schedule::parse_cfbfastr_schedule_for_season(CFB_CSV.as_bytes(), 2026).unwrap();
+    assert_eq!(games.len(), 1);
+    let game = &games[0];
+    assert_eq!(game.league, "cfb");
+    assert_eq!(game.game_type, "REG");
+    assert_eq!(game.week, 1);
+    assert_eq!(game.home_team, "ALA");
+    assert_eq!(game.away_team, "ECU");
+    assert_eq!(
+        game.kickoff_utc,
+        Utc.with_ymd_and_hms(2026, 9, 5, 16, 0, 0).unwrap()
+    );
+    assert_eq!(game.gameday, NaiveDate::from_ymd_opt(2026, 9, 5).unwrap());
+}
+
+#[test]
+fn cfb_parser_uses_team_name_when_abbreviation_missing() {
+    let csv = "game_id,season,week,season_type,start_date,home_team,home_abbreviation,away_team,away_abbreviation\n401,2026,1,regular,2026-09-05T16:00:00.000Z,Alabama,,East Carolina,NA\n";
+    let games = schedule::parse_cfbfastr_schedule_for_season(csv.as_bytes(), 2026).unwrap();
+    assert_eq!(games[0].home_team, "Alabama");
+    assert_eq!(games[0].away_team, "East Carolina");
+}
+
+#[test]
+fn cfb_parser_skips_other_seasons_and_missing_kickoff() {
+    let csv = "game_id,season,week,season_type,start_date,home_team,home_abbreviation,away_team,away_abbreviation\n1,2025,1,regular,2025-08-30T16:00:00.000Z,Old,OLD,Game,GAM\n2,2026,1,regular,,TBD,TBD,TBD,TBD\n3,2026,1,regular,2026-09-05T16:00:00.000Z,Alabama,ALA,East Carolina,ECU\n";
+    let games = schedule::parse_cfbfastr_schedule_for_season(csv.as_bytes(), 2026).unwrap();
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].game_id, "3");
+}
+
+#[tokio::test]
+async fn cfb_fetch_reads_gzip_and_caches() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let compressed = gzip_bytes(CFB_CSV.as_bytes());
+    let (url, server) = spawn_byte_server(2, move |request| {
+        if request.to_lowercase().contains("if-none-match: \"cfb1\"") {
+            http_response_bytes("304 Not Modified", "", b"")
+        } else {
+            http_response_bytes("200 OK", "ETag: \"cfb1\"\r\n", &compressed)
+        }
+    })
+    .await;
+    let http = ReqwestScheduleHttpClient::new(std::time::Duration::from_secs(5)).unwrap();
+    let provider = CfbScheduleProvider::new(url, http, config::cache_dir(), schedule_settings());
+    let first = provider.fetch_season(2026).await.unwrap();
+    assert_eq!(first.games.len(), 1);
+    assert_eq!(first.games[0].league, "cfb");
+    assert!(!first.served_from_cache);
+    assert!(schedule::cfb_cache_path_for_season(&config::cache_dir(), 2026).exists());
+    let second = provider.fetch_season(2026).await.unwrap();
+    assert_eq!(second.games.len(), 1);
+    assert!(second.served_from_cache);
+    server.await.unwrap();
+    clear_data_root();
+}
+
+#[tokio::test]
+async fn cfb_oversized_decompression_is_bounded() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let compressed = gzip_bytes(&vec![b'x'; 4096]);
+    let (url, server) =
+        spawn_byte_server(1, move |_| http_response_bytes("200 OK", "", &compressed)).await;
+    let http = ReqwestScheduleHttpClient::new(std::time::Duration::from_secs(5)).unwrap();
+    let settings = ScheduleConfig {
+        max_response_bytes: 128,
+        ..schedule_settings()
+    };
+    let provider = CfbScheduleProvider::new(url, http, config::cache_dir(), settings);
+    let error = provider.fetch_season(2026).await.unwrap_err();
+    assert!(matches!(error, ScheduleError::ResponseTooLarge { .. }));
+    server.await.unwrap();
+    clear_data_root();
+}
+
+#[test]
+fn default_cfb_schedule_url_uses_sportsdataverse_release() {
+    let url = schedule::default_cfb_schedule_url();
+    assert!(url.contains("sportsdataverse-data"));
+    assert!(url.contains("cfb_schedules_{season}.csv.gz"));
+}
+
+#[test]
+fn league_filter_defaults_to_both() {
+    assert_eq!(ScheduleConfig::default().league_filter, LeagueFilter::Both);
+    assert_eq!(LeagueFilter::parse("NFL"), Some(LeagueFilter::Nfl));
+    assert_eq!(LeagueFilter::parse("cfb"), Some(LeagueFilter::Cfb));
+    assert_eq!(LeagueFilter::parse("both"), Some(LeagueFilter::Both));
+    assert_eq!(LeagueFilter::parse("nope"), None);
+    assert!(LeagueFilter::Both.includes("cfb"));
+    assert!(!LeagueFilter::Cfb.includes("nfl"));
+}
+
+#[tokio::test]
+async fn uppercase_league_filter_is_normalized() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let path = config::config_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "version: 1\nschedule:\n  league_filter: CFB\n").unwrap();
+    let (loaded, warnings) = config::load().unwrap();
+    assert_eq!(loaded.schedule.league_filter, LeagueFilter::Cfb);
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.contains("invalid schedule.league_filter")),
+        "{warnings:?}"
+    );
+    clear_data_root();
+}
+
+#[tokio::test]
+async fn corrupt_league_filter_falls_back_to_both() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let path = config::config_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "version: 1\nschedule:\n  league_filter: nonsense\n").unwrap();
+    let (loaded, warnings) = config::load().unwrap();
+    assert_eq!(loaded.schedule.league_filter, LeagueFilter::Both);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("invalid schedule.league_filter"))
+    );
+    clear_data_root();
+}
+
+fn snapshot_with(
+    games: Vec<schedule::Game>,
+    cache_state: CacheState,
+    fetched_at: DateTime<Utc>,
+) -> schedule::ScheduleSnapshot {
+    schedule::ScheduleSnapshot {
+        games,
+        fetched_at,
+        cache_state,
+        served_from_cache: cache_state != CacheState::Fresh,
+    }
+}
+
+#[test]
+fn merge_snapshots_sorts_and_marks_stale() {
+    let early = schedule::Game {
+        league: "cfb".into(),
+        season: 2026,
+        game_type: "REG".into(),
+        week: 1,
+        gameday: NaiveDate::from_ymd_opt(2026, 9, 5).unwrap(),
+        kickoff_utc: Utc.with_ymd_and_hms(2026, 9, 5, 16, 0, 0).unwrap(),
+        home_team: "ALA".into(),
+        away_team: "ECU".into(),
+        game_id: "cfb-1".into(),
+    };
+    let late = schedule::Game {
+        kickoff_utc: Utc.with_ymd_and_hms(2026, 9, 11, 0, 20, 0).unwrap(),
+        gameday: NaiveDate::from_ymd_opt(2026, 9, 10).unwrap(),
+        game_id: "nfl-1".into(),
+        league: "nfl".into(),
+        ..early.clone()
+    };
+    let older = Utc.with_ymd_and_hms(2026, 9, 1, 0, 0, 0).unwrap();
+    let newer = Utc.with_ymd_and_hms(2026, 9, 2, 0, 0, 0).unwrap();
+    let merged = schedule::merge_snapshots(
+        snapshot_with(vec![late], CacheState::Stale, older),
+        snapshot_with(vec![early], CacheState::Fresh, newer),
+    );
+    assert_eq!(merged.games[0].game_id, "cfb-1");
+    assert_eq!(merged.games[1].game_id, "nfl-1");
+    assert_eq!(merged.cache_state, CacheState::Stale);
+    assert_eq!(merged.fetched_at, older);
+    assert!(merged.served_from_cache);
+}
+
+#[tokio::test]
+async fn league_filter_selects_providers() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+
+    let nfl_client = FakeScheduleClient::new(vec![schedule_body(NFL_CSV)]);
+    let cfb_client = FakeScheduleClient::new(vec![schedule_body(CFB_CSV)]);
+    let nfl = NflScheduleProvider::new(
+        "https://nfl.test/schedule.csv",
+        nfl_client.clone(),
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let cfb = CfbScheduleProvider::new(
+        "https://cfb.test/{season}.csv.gz",
+        cfb_client.clone(),
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let nfl_only = schedule::fetch_league_schedule(LeagueFilter::Nfl, 2026, &nfl, &cfb)
+        .await
+        .unwrap();
+    assert_eq!(nfl_only.snapshot.games.len(), 1);
+    assert_eq!(nfl_only.snapshot.games[0].league, "nfl");
+    assert!(cfb_client.calls().is_empty());
+
+    let nfl_client = FakeScheduleClient::new(vec![schedule_body(NFL_CSV)]);
+    let cfb_client = FakeScheduleClient::new(vec![schedule_body(CFB_CSV)]);
+    let nfl = NflScheduleProvider::new(
+        "https://nfl.test/schedule.csv",
+        nfl_client.clone(),
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let cfb = CfbScheduleProvider::new(
+        "https://cfb.test/{season}.csv.gz",
+        cfb_client.clone(),
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let cfb_only = schedule::fetch_league_schedule(LeagueFilter::Cfb, 2026, &nfl, &cfb)
+        .await
+        .unwrap();
+    assert_eq!(cfb_only.snapshot.games.len(), 1);
+    assert_eq!(cfb_only.snapshot.games[0].league, "cfb");
+    assert!(nfl_client.calls().is_empty());
+
+    let nfl_client = FakeScheduleClient::new(vec![schedule_body(NFL_CSV)]);
+    let cfb_client = FakeScheduleClient::new(vec![schedule_body(CFB_CSV)]);
+    let nfl = NflScheduleProvider::new(
+        "https://nfl.test/schedule.csv",
+        nfl_client.clone(),
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let cfb = CfbScheduleProvider::new(
+        "https://cfb.test/{season}.csv.gz",
+        cfb_client.clone(),
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let both = schedule::fetch_league_schedule(LeagueFilter::Both, 2026, &nfl, &cfb)
+        .await
+        .unwrap();
+    assert_eq!(both.snapshot.games.len(), 2);
+    assert_eq!(both.snapshot.games[0].league, "cfb");
+    assert_eq!(both.snapshot.games[1].league, "nfl");
+    clear_data_root();
+}
+
+#[tokio::test]
+async fn lazy_league_selection_skips_unused_provider_builder() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let nfl_client = FakeScheduleClient::new(vec![schedule_body(NFL_CSV)]);
+    let result = schedule::fetch_league_schedule_lazy(
+        LeagueFilter::Nfl,
+        2026,
+        || {
+            Ok(NflScheduleProvider::new(
+                "https://nfl.test/schedule.csv",
+                nfl_client.clone(),
+                config::cache_dir(),
+                schedule_settings(),
+            ))
+        },
+        || -> Result<CfbScheduleProvider<FakeScheduleClient>, ScheduleError> {
+            Err(ScheduleError::Unavailable)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.snapshot.games.len(), 1);
+    assert_eq!(result.snapshot.games[0].league, "nfl");
+    assert!(result.warnings.is_empty());
+    clear_data_root();
+}
+
+#[tokio::test]
+async fn partial_availability_returns_surviving_league_with_warning() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let nfl_client = FakeScheduleClient::new(vec![schedule_body(NFL_CSV)]);
+    let cfb_client = FakeScheduleClient::new(vec![Err(ScheduleError::Status { status: 503 })]);
+    let nfl = NflScheduleProvider::new(
+        "https://nfl.test/schedule.csv",
+        nfl_client,
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let cfb = CfbScheduleProvider::new(
+        "https://cfb.test/{season}.csv.gz",
+        cfb_client,
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let result = schedule::fetch_league_schedule(LeagueFilter::Both, 2026, &nfl, &cfb)
+        .await
+        .unwrap();
+    assert_eq!(result.snapshot.games.len(), 1);
+    assert_eq!(result.snapshot.games[0].league, "nfl");
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("college football schedule unavailable"))
+    );
+    clear_data_root();
+}
+
+#[tokio::test]
+async fn partial_cfb_availability_returns_nfl_with_warning() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let nfl_client = FakeScheduleClient::new(vec![Err(ScheduleError::Status { status: 503 })]);
+    let cfb_client = FakeScheduleClient::new(vec![schedule_body(CFB_CSV)]);
+    let nfl = NflScheduleProvider::new(
+        "https://nfl.test/schedule.csv",
+        nfl_client,
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let cfb = CfbScheduleProvider::new(
+        "https://cfb.test/{season}.csv.gz",
+        cfb_client,
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let result = schedule::fetch_league_schedule(LeagueFilter::Both, 2026, &nfl, &cfb)
+        .await
+        .unwrap();
+    assert_eq!(result.snapshot.games.len(), 1);
+    assert_eq!(result.snapshot.games[0].league, "cfb");
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("NFL schedule unavailable"))
+    );
+    clear_data_root();
+}
+
+#[tokio::test]
+async fn both_leagues_failing_is_typed_error() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let nfl_client = FakeScheduleClient::new(vec![Err(ScheduleError::Status { status: 503 })]);
+    let cfb_client = FakeScheduleClient::new(vec![Err(ScheduleError::Status { status: 502 })]);
+    let nfl = NflScheduleProvider::new(
+        "https://nfl.test/schedule.csv",
+        nfl_client,
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let cfb = CfbScheduleProvider::new(
+        "https://cfb.test/{season}.csv.gz",
+        cfb_client,
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    let error = schedule::fetch_league_schedule(LeagueFilter::Both, 2026, &nfl, &cfb)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ScheduleError::AllLeaguesUnavailable { .. }));
+    clear_data_root();
+}
+
+// Value: protects=CFB season URL substitutes {season} before fetch; fails_when=season_url stops replacing the template; why_new=default_cfb test only checks the template exists; seam=none; no_claim=real release HTTP (fake client)
+#[tokio::test]
+async fn cfb_provider_substitutes_requested_season_in_url() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let cfb_client = FakeScheduleClient::new(vec![schedule_body(CFB_CSV)]);
+    let cfb = CfbScheduleProvider::new(
+        "https://cfb.test/cfb_schedules_{season}.csv.gz",
+        cfb_client.clone(),
+        config::cache_dir(),
+        schedule_settings(),
+    );
+    cfb.fetch_season(2026).await.unwrap();
+    assert_eq!(
+        cfb_client.calls(),
+        vec!["https://cfb.test/cfb_schedules_2026.csv.gz".to_string()]
+    );
+    clear_data_root();
+}
+
+// Value: protects=merge_snapshots marks both-fresh Fresh and both-uncached Uncached with served_from_cache union; fails_when=cache_state precedence collapses or OR inverts; why_new=merge test covers only the Stale branch; seam=none; no_claim=none beyond protects
+#[test]
+fn merge_snapshots_marks_fresh_and_uncached() {
+    let game = schedule::Game {
+        league: "nfl".into(),
+        season: 2026,
+        game_type: "REG".into(),
+        week: 1,
+        gameday: NaiveDate::from_ymd_opt(2026, 9, 10).unwrap(),
+        kickoff_utc: Utc.with_ymd_and_hms(2026, 9, 10, 0, 20, 0).unwrap(),
+        home_team: "KC".into(),
+        away_team: "BAL".into(),
+        game_id: "nfl-fresh".into(),
+    };
+    let older = Utc.with_ymd_and_hms(2026, 9, 1, 0, 0, 0).unwrap();
+    let newer = Utc.with_ymd_and_hms(2026, 9, 2, 0, 0, 0).unwrap();
+    let fresh = schedule::merge_snapshots(
+        schedule::ScheduleSnapshot {
+            games: vec![game],
+            fetched_at: older,
+            cache_state: CacheState::Fresh,
+            served_from_cache: false,
+        },
+        schedule::ScheduleSnapshot {
+            games: Vec::new(),
+            fetched_at: newer,
+            cache_state: CacheState::Fresh,
+            served_from_cache: false,
+        },
+    );
+    assert_eq!(fresh.cache_state, CacheState::Fresh);
+    assert!(!fresh.served_from_cache);
+    assert_eq!(fresh.fetched_at, older);
+
+    let uncached = schedule::merge_snapshots(
+        schedule::ScheduleSnapshot {
+            games: Vec::new(),
+            fetched_at: older,
+            cache_state: CacheState::Uncached,
+            served_from_cache: false,
+        },
+        schedule::ScheduleSnapshot {
+            games: Vec::new(),
+            fetched_at: newer,
+            cache_state: CacheState::Uncached,
+            served_from_cache: false,
+        },
+    );
+    assert_eq!(uncached.cache_state, CacheState::Uncached);
+    assert!(!uncached.served_from_cache);
+}
+
+// Value: protects=cfb_game_type maps postseason/playoff to POST and unknown types uppercased; fails_when=season_type match loses POST arms or downcases; why_new=fixture test only covers regular; seam=none; no_claim=upstream label set (fixture only)
+#[test]
+fn cfb_game_type_maps_postseason_and_unknown() {
+    let csv = "game_id,season,week,season_type,start_date,home_team,home_abbreviation,away_team,away_abbreviation\n1,2026,1,postseason,2026-01-01T17:00:00.000Z,Alabama,ALA,Georgia,UGA\n2,2026,1,playoff,2026-01-08T17:00:00.000Z,Ohio State,OSU,Texas,TEX\n3,2026,1,bowl,2026-12-20T17:00:00.000Z,LSU,LSU,Clemson,CLE\n";
+    let games = schedule::parse_cfbfastr_schedule_for_season(csv.as_bytes(), 2026).unwrap();
+    assert_eq!(games.len(), 3);
+    assert_eq!(games[0].game_type, "POST");
+    assert_eq!(games[1].game_type, "POST");
+    assert_eq!(games[2].game_type, "BOWL");
+}
+
+// Value: protects=CFB provider serves stale cache when the source errors; fails_when=cache fallback or age-based Stale classification breaks; why_new=CFB provider is new and stale test covers NFL only; seam=none; no_claim=live release outage (local 503 server)
+#[tokio::test]
+async fn cfb_stale_cache_is_served_when_source_fails() {
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let cached_games =
+        schedule::parse_cfbfastr_schedule_for_season(CFB_CSV.as_bytes(), 2026).unwrap();
+    let cache_path = schedule::cfb_cache_path_for_season(&config::cache_dir(), 2026);
+    fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    let old = Utc::now() - chrono::Duration::hours(72);
+    let entry = serde_json::json!({
+        "fetched_at": old,
+        "etag": null,
+        "last_modified": null,
+        "games": cached_games,
+    });
+    fs::write(&cache_path, serde_json::to_string(&entry).unwrap()).unwrap();
+    let (url, server) =
+        spawn_server(1, |_| http_response("503 Service Unavailable", "", "down")).await;
+    let http = ReqwestScheduleHttpClient::new(std::time::Duration::from_secs(5)).unwrap();
+    let provider = CfbScheduleProvider::new(url, http, config::cache_dir(), schedule_settings());
+    let snapshot = provider.fetch_season(2026).await.unwrap();
+    assert_eq!(snapshot.games.len(), 1);
+    assert_eq!(snapshot.games[0].league, "cfb");
+    assert_eq!(snapshot.cache_state, CacheState::Stale);
+    assert!(snapshot.is_stale());
+    server.await.unwrap();
+    clear_data_root();
+}
+
+// Value: protects=CFB parser returns MissingColumn when a required header is absent; fails_when=schema guard removed or wrong column named; why_new=no test covers CFB header validation; seam=none; no_claim=current sportsdataverse schema (fixture only)
+#[test]
+fn cfb_parser_reports_missing_required_column() {
+    let csv =
+        "game_id,season,week,season_type,home_team,away_team\n1,2026,1,regular,Alabama,Georgia\n";
+    let error = schedule::parse_cfbfastr_schedule_for_season(csv.as_bytes(), 2026).unwrap_err();
+    match error {
+        ScheduleError::MissingColumn { column } => assert_eq!(column, "start_date"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
 fn yaml_source_loads_with_sentinel_and_warnings() {
     let limits = SourceConfig::default();
     let load = source::load_file(&fixture("source-valid.yaml"), &limits).unwrap();
@@ -604,6 +1204,8 @@ fn human_test_report_persists_and_bias_selection() {
         discovered_at: None,
         reason: "discovered".into(),
         playable: true,
+        over_under: None,
+        total: None,
     }];
     reports::apply_to_candidates(&reports, &mut candidates);
     assert!(candidates[0].human_pass);
@@ -972,6 +1574,8 @@ fn redzone_candidates_survive_matching() {
         discovered_at: None,
         reason: "discovered RedZone".into(),
         playable: true,
+        over_under: None,
+        total: None,
     };
     let mut warnings = Vec::new();
     let matched = source::match_candidates(vec![candidate], &sample_games(), &mut warnings);
