@@ -3,15 +3,18 @@ use std::path::PathBuf;
 
 use chrono::{NaiveDate, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
-use stream_hub_core::config::{self, Config, SourceConfig};
+use stream_hub_core::config::{self, Config, LeagueFilter, SourceConfig};
 use stream_hub_core::discovery::{self, ReqwestDiscoveryHttpClient};
 use stream_hub_core::layout;
 use stream_hub_core::playback::{LaunchRequest, PlayerManager};
 use stream_hub_core::reports::{self, PresetTestReport, TestResult};
-use stream_hub_core::schedule::{
-    self, ReqwestScheduleHttpClient, ScheduleProvider, ScheduleSnapshot,
-};
+use stream_hub_core::schedule::{self, ReqwestScheduleHttpClient, ScheduleSnapshot};
 use stream_hub_core::source;
+
+fn parse_league(value: &str) -> Result<LeagueFilter, String> {
+    LeagueFilter::parse(value)
+        .ok_or_else(|| format!("invalid league {value:?}; expected nfl, cfb, or both"))
+}
 
 #[derive(Debug, Clone, ValueEnum)]
 enum ReportResult {
@@ -32,6 +35,9 @@ struct Cli {
     /// Load a local YAML source file instead of the configured path.
     #[arg(long, global = true)]
     source_file: Option<PathBuf>,
+    /// Select which leagues to load: nfl, cfb, or both.
+    #[arg(long, global = true, value_parser = parse_league)]
+    league: Option<LeagueFilter>,
     /// Skip runtime aggregator discovery.
     #[arg(long, global = true)]
     offline: bool,
@@ -77,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source_file = cli.source_file;
     let offline = cli.offline;
     let (config, warnings) = config::load()?;
+    let league = cli.league.unwrap_or(config.schedule.league_filter);
     for warning in warnings {
         eprintln!("warning: {warning}");
     }
@@ -131,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Games { season, date } => {
-            let snapshot = load_schedule(schedule_file.as_deref(), &config, season).await?;
+            let snapshot = load_schedule(schedule_file.as_deref(), &config, league, season).await?;
             print_schedule_status(&snapshot);
             let games = match date {
                 Some(day) => snapshot.games_for_gameday(day),
@@ -154,7 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Candidates { game_id } => {
-            let snapshot = load_schedule(schedule_file.as_deref(), &config, 2026).await?;
+            let snapshot = load_schedule(schedule_file.as_deref(), &config, league, 2026).await?;
             print_schedule_status(&snapshot);
             let mut warnings = Vec::new();
             let mut candidates = load_candidates(
@@ -190,7 +197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             candidate,
             once,
         } => {
-            let snapshot = load_schedule(schedule_file.as_deref(), &config, 2026).await?;
+            let snapshot = load_schedule(schedule_file.as_deref(), &config, league, 2026).await?;
             print_schedule_status(&snapshot);
             let mut warnings = Vec::new();
             let mut candidates = load_candidates(
@@ -236,10 +243,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn load_schedule(
     schedule_file: Option<&std::path::Path>,
     config: &Config,
+    league: LeagueFilter,
     season: u16,
 ) -> Result<ScheduleSnapshot, Box<dyn std::error::Error>> {
     if let Some(path) = schedule_file {
-        let games = schedule::parse_nflverse_schedule(&fs::read(path)?)?;
+        if league == LeagueFilter::Cfb {
+            eprintln!(
+                "warning: local schedule files contain NFL games only; --league cfb cannot be satisfied"
+            );
+        }
+        let games = schedule::parse_nflverse_schedule(&fs::read(path)?)?
+            .into_iter()
+            .filter(|game| league.includes(&game.league))
+            .collect();
         return Ok(ScheduleSnapshot {
             games,
             fetched_at: Utc::now(),
@@ -247,15 +263,30 @@ async fn load_schedule(
             served_from_cache: false,
         });
     }
-    let http = ReqwestScheduleHttpClient::new(std::time::Duration::from_secs(
-        config.schedule.timeout_seconds,
-    ))?;
-    let provider = schedule::NflScheduleProvider::with_defaults(
-        http,
-        config::cache_dir(),
-        config.schedule.clone(),
-    );
-    Ok(provider.fetch_season(season).await?)
+    let timeout = std::time::Duration::from_secs(config.schedule.timeout_seconds);
+    let result = schedule::fetch_league_schedule_lazy(
+        league,
+        season,
+        || {
+            Ok(schedule::NflScheduleProvider::with_defaults(
+                ReqwestScheduleHttpClient::new(timeout)?,
+                config::cache_dir(),
+                config.schedule.clone(),
+            ))
+        },
+        || {
+            Ok(schedule::CfbScheduleProvider::with_defaults(
+                ReqwestScheduleHttpClient::new(timeout)?,
+                config::cache_dir(),
+                config.schedule.clone(),
+            ))
+        },
+    )
+    .await?;
+    for warning in result.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(result.snapshot)
 }
 
 fn print_schedule_status(snapshot: &ScheduleSnapshot) {

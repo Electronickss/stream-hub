@@ -39,6 +39,115 @@ fn missing_source_shows_guidance_and_exits_cleanly() {
 }
 
 #[test]
+fn league_flag_filters_local_schedule() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
+    for (league, expected) in [("nfl", true), ("cfb", false), ("both", true)] {
+        let output = cli()
+            .args(["--schedule-file", fixture("schedule.csv").to_str().unwrap()])
+            .args(["--league", league, "games", "--season", "2024"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "league {league} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.contains("2024_01_KC_BAL"),
+            expected,
+            "league {league} stdout: {stdout}"
+        );
+        if league == "cfb" {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("local schedule files contain NFL games only"),
+                "{stderr}"
+            );
+        }
+    }
+    unsafe { std::env::remove_var("STREAM_HUB_DATA_DIR") };
+}
+
+fn write_league_config(root: &std::path::Path, league: &str) {
+    let dir = root.join("stream-hub");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.yaml"),
+        format!("version: 1\nschedule:\n  league_filter: {league}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn config_league_filter_is_honored_without_flag() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    write_league_config(temp.path(), "cfb");
+    unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
+    let output = cli()
+        .args(["--schedule-file", fixture("schedule.csv").to_str().unwrap()])
+        .args(["games", "--season", "2024"])
+        .output()
+        .unwrap();
+    unsafe { std::env::remove_var("STREAM_HUB_DATA_DIR") };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("2024_01_KC_BAL"), "stdout: {stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("local schedule files contain NFL games only"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn config_league_filter_accepts_uppercase_without_resetting_to_both() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    write_league_config(temp.path(), "CFB");
+    unsafe { std::env::set_var("STREAM_HUB_DATA_DIR", temp.path()) };
+    let output = cli()
+        .args(["--schedule-file", fixture("schedule.csv").to_str().unwrap()])
+        .args(["games", "--season", "2024"])
+        .output()
+        .unwrap();
+    unsafe { std::env::remove_var("STREAM_HUB_DATA_DIR") };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("2024_01_KC_BAL"), "stdout: {stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("invalid schedule.league_filter"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn league_flag_rejects_invalid_value() {
+    let output = cli().args(["--league", "nope", "games"]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid league"), "{stderr}");
+}
+
+#[test]
 fn play_auto_selects_and_reaps_fake_player() {
     if cfg!(windows) {
         return;

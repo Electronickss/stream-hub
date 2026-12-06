@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1] - 2026-12-06
+
+### Added
+- You can now load college football schedules alongside NFL games and filter the schedule to NFL, CFB, or both from Settings, `config.yaml`, or the CLI `--league` flag.
+- The CLI now uses your saved league filter when `--league` is omitted, so the headless view matches the app.
+
+### Fixed
+- A local `--schedule-file` used with `--league cfb` now warns that local files contain NFL games only instead of returning a silent empty schedule.
+- League filter values in `config.yaml` are accepted case-insensitively and normalized instead of being reset to `both`.
+- Malformed entries in a source YAML file are skipped with an actionable warning naming the entry, while the rest of the file still loads.
+- When both leagues load, the app now says which league is stale or served from cache.
+
 ## [0.1.7.0] - 2026-12-04
 
 ### Fixed

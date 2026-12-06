@@ -46,6 +46,7 @@ Global options:
 
 - `--schedule-file PATH`: parse a local nflverse-style schedule CSV instead of fetching.
 - `--source-file PATH`: load a local YAML source file instead of the configured path.
+- `--league nfl|cfb|both`: select which leagues to load; defaults to `schedule.league_filter`.
 - `--offline`: skip runtime aggregator discovery.
 
 For fake-player CLI tests, `play --once` starts one process and waits for it to exit.

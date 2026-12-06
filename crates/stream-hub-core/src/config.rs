@@ -119,10 +119,47 @@ impl Default for SourceConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LeagueFilter {
+    Nfl,
+    Cfb,
+    #[default]
+    Both,
+}
+
+impl LeagueFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nfl => "nfl",
+            Self::Cfb => "cfb",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "nfl" => Some(Self::Nfl),
+            "cfb" => Some(Self::Cfb),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub fn includes(self, league: &str) -> bool {
+        match self {
+            Self::Nfl => league.eq_ignore_ascii_case("nfl"),
+            Self::Cfb => league.eq_ignore_ascii_case("cfb"),
+            Self::Both => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScheduleConfig {
     pub lookahead_days: u8,
+    pub league_filter: LeagueFilter,
     pub max_staleness_hours: u64,
     pub timeout_seconds: u64,
     pub max_response_bytes: u64,
@@ -132,6 +169,7 @@ impl Default for ScheduleConfig {
     fn default() -> Self {
         Self {
             lookahead_days: 7,
+            league_filter: LeagueFilter::Both,
             max_staleness_hours: 48,
             timeout_seconds: 15,
             max_response_bytes: 16 * 1024 * 1024,
@@ -359,6 +397,43 @@ fn sanitize_config_values(raw: &mut serde_yaml::Value, warnings: &mut Vec<String
                 ));
             }
             schedule.insert(key, serde_yaml::to_value(7).unwrap());
+        }
+        let league_key = serde_yaml::Value::String("league_filter".to_owned());
+        let has_league = schedule.get(&league_key).is_some();
+        let league_value = schedule
+            .get(&league_key)
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+        let canonical_league = league_value.as_deref().and_then(|filter| {
+            if filter.eq_ignore_ascii_case("nfl") {
+                Some(LeagueFilter::Nfl)
+            } else if filter.eq_ignore_ascii_case("cfb") {
+                Some(LeagueFilter::Cfb)
+            } else if filter.eq_ignore_ascii_case("both") {
+                Some(LeagueFilter::Both)
+            } else {
+                None
+            }
+        });
+        match canonical_league {
+            Some(filter) => {
+                schedule.insert(
+                    league_key,
+                    serde_yaml::Value::String(filter.as_str().to_owned()),
+                );
+            }
+            None => {
+                if has_league {
+                    warnings.push(format!(
+                        "{}: invalid schedule.league_filter; using both",
+                        path.display()
+                    ));
+                }
+                schedule.insert(
+                    league_key,
+                    serde_yaml::Value::String(LeagueFilter::Both.as_str().to_owned()),
+                );
+            }
         }
         sanitize_u64_field(schedule, "timeout_seconds", 1, 300, 15, warnings, path);
         sanitize_u64_field(

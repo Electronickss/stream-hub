@@ -110,6 +110,15 @@ pub struct SourceFile {
     pub streams: Vec<StreamEntry>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RawSourceFile {
+    version: u32,
+    #[serde(default)]
+    defaults: SourceDefaults,
+    #[serde(default)]
+    streams: Vec<serde_yaml::Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum CandidateOrigin {
     Manual,
@@ -262,12 +271,7 @@ pub fn load_file(path: &Path, limits: &SourceConfig) -> Result<SourceLoad, Sourc
             path: path.to_path_buf(),
         });
     }
-    let file: SourceFile = serde_yaml::from_str(&body).map_err(|source| SourceError::Parse {
-        path: path.to_path_buf(),
-        index: 0,
-        source,
-    })?;
-    validate_file(&file, path, limits)
+    parse_source(&body, path, limits)
 }
 
 pub fn parse_str(
@@ -280,19 +284,15 @@ pub fn parse_str(
             path: path.to_path_buf(),
         });
     }
-    let file: SourceFile = serde_yaml::from_str(body).map_err(|source| SourceError::Parse {
+    parse_source(body, path, limits)
+}
+
+fn parse_source(body: &str, path: &Path, limits: &SourceConfig) -> Result<SourceLoad, SourceError> {
+    let file: RawSourceFile = serde_yaml::from_str(body).map_err(|source| SourceError::Parse {
         path: path.to_path_buf(),
         index: 0,
         source,
     })?;
-    validate_file(&file, path, limits)
-}
-
-fn validate_file(
-    file: &SourceFile,
-    path: &Path,
-    limits: &SourceConfig,
-) -> Result<SourceLoad, SourceError> {
     if file.version != SOURCE_VERSION {
         return Err(SourceError::UnsupportedVersion {
             found: file.version,
@@ -307,8 +307,16 @@ fn validate_file(
         });
     }
     let mut load = SourceLoad::default();
-    for (index, entry) in file.streams.iter().enumerate() {
-        match validate_entry(entry, &file.defaults, limits) {
+    for (index, raw_entry) in file.streams.iter().enumerate() {
+        let entry: StreamEntry = match serde_yaml::from_value(raw_entry.clone()) {
+            Ok(entry) => entry,
+            Err(source) => {
+                load.warnings
+                    .push(format!("{path:?} entry {index}: {source}"));
+                continue;
+            }
+        };
+        match validate_entry(&entry, &file.defaults, limits) {
             Ok(()) => {
                 let playable = is_playable_url(&entry.url);
                 let health = if playable {
@@ -324,7 +332,7 @@ fn validate_file(
                         .unwrap_or_else(|| entry.game_id.clone().unwrap_or_default())
                         .to_owned(),
                     channel: entry.channel,
-                    fallback_key: fallback_key_for_entry(entry),
+                    fallback_key: fallback_key_for_entry(&entry),
                     url: entry.url.clone(),
                     label: entry.label.clone().unwrap_or_else(|| entry.id.clone()),
                     source_id: entry.id.clone(),

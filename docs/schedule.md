@@ -1,6 +1,6 @@
 # Schedule behavior
 
-The client fetches the published nflverse `games.csv` release by default. The response contains multiple seasons; the provider keeps only the requested season and ignores historical rows without kickoff times. Games carry a stable `game_id`, season, game type, week, gameday, kickoff time, and home/away teams.
+The client fetches the published nflverse `games.csv` release for NFL games and the sportsdataverse `cfb_schedules_{season}.csv.gz` release for college football. Both responses contain multiple rows; each provider keeps only the requested season and ignores historical rows without kickoff times. Games carry a stable `game_id`, league, season, game type, week, gameday, kickoff time, and home/away teams.
 
 ## Fetching and caching
 
@@ -10,6 +10,8 @@ The client fetches the published nflverse `games.csv` release by default. The re
 - If the network fails and a cached snapshot exists, the cached snapshot is served as stale with a visible warning.
 - If the network returns an error status and no usable cache exists, the CLI and shell surface the HTTP status.
 - If the network fails and no usable cache exists, the CLI and shell surface a typed error.
+- The CFB release is gzip-compressed but served without `Content-Encoding: gzip`; the client detects the gzip magic bytes and bounds the decompressed payload by `max_response_bytes`.
+- With `league_filter: both`, one league may be served while the other fails; the surviving games load with a warning naming the unavailable league. Only when both leagues fail is the typed `AllLeaguesUnavailable` error surfaced.
 
 Configuration keys under `schedule`:
 
@@ -19,13 +21,24 @@ schedule:
   timeout_seconds: 15
   max_response_bytes: 16777216
   lookahead_days: 7
+  league_filter: both # nfl, cfb, or both
 ```
 
-`lookahead_days` must be an integer from 1 through 30. Invalid values are replaced with the default of 7 and reported as a warning when the config is loaded.
+`lookahead_days` must be an integer from 1 through 30. Invalid values are replaced with the default of 7 and reported as a warning when the config is loaded. `league_filter` accepts `nfl`, `cfb`, or `both` case-insensitively and is normalized to lowercase; invalid values fall back to `both` with a warning. The default is `both`.
+
+## League filter
+
+`schedule.league_filter` (Settings: NFL, CFB, Both) selects which league providers load before the lookahead window is applied:
+
+- `nfl` fetches only the nflverse schedule.
+- `cfb` fetches only the sportsdataverse college schedule.
+- `both` fetches both concurrently and merges the games in kickoff order. If either league is served stale or from cache, the load includes a league-labelled warning; the merged snapshot is conservatively marked stale when either league is stale.
+
+The CLI exposes the same selection as a global `--league nfl|cfb|both` flag. When the flag is omitted, the CLI uses `schedule.league_filter`; the flag overrides it. With a local `--schedule-file`, the flag filters the parsed rows by league, and `--league cfb` warns because local files contain NFL rows only. Changing the setting in the shell saves the config and refreshes the schedule immediately.
 
 ## Views and lookahead
 
-The shell keeps display and game-day controls in one collapsible Settings section: source file, aggregators, warm status, manual session handoff, lookahead days, default view mode, and the team-assets toggle. The default view is saved to `view.mode`:
+The shell keeps display and game-day controls in one collapsible Settings section: source file, aggregators, warm status, manual session handoff, lookahead days, league filter, default view mode, and the team-assets toggle. The default view is saved to `view.mode`:
 
 ```yaml
 view:
@@ -41,7 +54,7 @@ Changing the view keeps the loaded schedule and selected game. Collapsing Settin
 
 ## Local CSV input
 
-Use `--schedule-file` with the CLI to parse a local nflverse-style CSV. Required columns are:
+Use `--schedule-file` with the CLI to parse a local nflverse-style CSV (NFL rows only; the flag still applies the league filter and warns when the selected league cannot be satisfied). Required columns are:
 
 - `season`
 - `game_type`
@@ -80,6 +93,27 @@ RedZone is a channel window, not a game. It is available when the loaded schedul
 - `stale_cache_is_served_when_source_fails`
 - `no_cache_and_no_network_is_error`
 - `oversized_response_is_bounded`
+- `cfb_fixture_maps_release_columns`
+- `cfb_parser_uses_team_name_when_abbreviation_missing`
+- `cfb_parser_skips_other_seasons_and_missing_kickoff`
+- `cfb_fetch_reads_gzip_and_caches`
+- `cfb_oversized_decompression_is_bounded`
+- `default_cfb_schedule_url_uses_sportsdataverse_release`
+- `league_filter_defaults_to_both`
+- `corrupt_league_filter_falls_back_to_both`
+- `uppercase_league_filter_is_normalized`
+- `lazy_league_selection_skips_unused_provider_builder`
+- `merge_snapshots_sorts_and_marks_stale`
+- `league_filter_selects_providers`
+- `partial_availability_returns_surviving_league_with_warning`
+- `partial_cfb_availability_returns_nfl_with_warning`
+- `both_leagues_failing_is_typed_error`
+- `league_filter_control_persists`
+- `league_filter_radio_sets_pending_selection`
+- `league_flag_filters_local_schedule`
+- `league_flag_rejects_invalid_value`
+- `config_league_filter_is_honored_without_flag`
+- `config_league_filter_accepts_uppercase_without_resetting_to_both`
 - `matching_supports_stable_id_fallback_and_collisions`
 - `redzone_window_requires_sunday_afternoon`
 - `default_schedule_url_uses_published_nflverse_release`
