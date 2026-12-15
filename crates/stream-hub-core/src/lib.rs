@@ -1,10 +1,13 @@
+pub mod adaptive_selection;
 pub mod aggregator;
 pub mod config;
+pub mod device_capability;
 pub mod diagnostics;
 pub mod discovery;
 pub mod error;
 pub mod layout;
 pub mod mpv_ipc;
+pub mod network_capability;
 pub mod playback;
 pub mod reports;
 pub mod research_targets;
@@ -13,6 +16,7 @@ pub mod schedule;
 pub mod session;
 pub mod site_profile;
 pub mod source;
+pub mod stream_telemetry;
 pub mod team_assets;
 pub mod warm_cache;
 

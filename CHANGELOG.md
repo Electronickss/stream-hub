@@ -2,6 +2,9 @@
 
 ## [0.2.2] - 2026-12-15
 
+### Added
+- Core models for network capability probing, device decode capacity, stream telemetry sampling, and adaptive selection policy (scaffold; not yet wired into playback).
+
 ### Fixed
 - Corrected release version metadata to use `0.2.2` (no fourth version digit).
 - Updated documentation for the league filter and current release workflow behavior.
