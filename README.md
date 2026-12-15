@@ -1,38 +1,24 @@
 # stream-hub
 
-`stream-hub` is a game-first NFL streams client. It fetches the NFL schedule, discovers candidate streams from researched aggregators with the local YAML source file retained as a manual fallback, checks candidate health, and launches the best candidate in an allowed external player. End users choose a game, or RedZone during the Sunday channel window; stream selection stays internal.
+`stream-hub` is a game-first football streams client. It loads NFL and college football schedules, discovers candidate streams (with an optional local YAML fallback), checks candidate health, and launches the best healthy candidate in an allowed external player. You pick a game (or RedZone during the Sunday window); stream selection stays internal.
 
-## Layout
+## Using the app
 
-- `crates/stream-hub-core`: schedule, source validation, discovery, ranking, playback, reports, and layout logic.
-- `crates/stream-hub-cli`: headless reference shell.
-- `crates/stream-hub-shell`: shared native GUI shell.
-- `shells/macos`, `shells/linux`, `shells/windows`: OS entrypoints.
+1. **Install / launch**
+   - Download the asset for your OS from the GitHub Release for the version you want (`.dmg` on macOS, raw binary on Linux/Windows). See [Releases](#releases).
+   - Or run from source (see [Contributing](CONTRIBUTING.md)):
+     ```sh
+     cargo run -p stream-hub-macos    # or -linux / -windows
+     ```
+2. **First run.** The app creates a config in your OS app-data directory (see [State locations](#state-locations)) and writes a default `config.yaml`. No real stream URLs are bundled.
+3. **Pick a league and game.** Use **Settings** to choose league filter (`NFL`, `CFB`, or `Both`), lookahead window, view mode (list/detail/grid/board), and team assets. The game list shows upcoming games; select a game to see details/candidates.
+4. **Start playback.** Press play/watch for the selected game (or RedZone when available). The app picks the best healthy candidate and launches it in your configured player (`mpv`, `vlc`, or browser). Use pop-out or external grid layout to place player windows across displays.
+5. **Sources & discovery.** Aggregator discovery is the normal path. You can also set a local source YAML (Settings → source file) as a manual fallback; see `docs/source-file.md`. Use Refresh to reload schedule/sources.
+6. **Diagnostics / reports.** The control window shows active windows and diagnostics. You can submit a human-test report from diagnostics; report forwarding failures do not discard the local report.
 
-## Requirements
+## Using the CLI
 
-- Rust 1.100.0, pinned in `rust-toolchain.toml`.
-- One of `mpv`, `vlc`, or browser launch support for the target OS.
-
-## Build and run
-
-Build every target:
-
-```sh
-cargo build --workspace
-```
-
-Run the native shell for the current OS:
-
-```sh
-cargo run -p stream-hub-macos
-cargo run -p stream-hub-linux
-cargo run -p stream-hub-windows
-```
-
-The shell opens a control window. Pick a game, refresh sources, then start playback. Active player windows and diagnostics are shown in the same control window. Pop-out mode places each external player independently; external grid mode tiles the player windows. A human-test report can be submitted from the diagnostics area, and forwarding failures do not discard the local report.
-
-Run the CLI reference shell:
+The CLI is a headless reference shell:
 
 ```sh
 cargo run -p stream-hub-cli -- games --season 2026
@@ -42,14 +28,7 @@ cargo run -p stream-hub-cli -- presets
 cargo run -p stream-hub-cli -- layout
 ```
 
-Global options:
-
-- `--schedule-file PATH`: parse a local nflverse-style schedule CSV instead of fetching.
-- `--source-file PATH`: load a local YAML source file instead of the configured path.
-- `--league nfl|cfb|both`: select which leagues to load; defaults to `schedule.league_filter`.
-- `--offline`: skip runtime aggregator discovery.
-
-For fake-player CLI tests, `play --once` starts one process and waits for it to exit.
+Global options: `--schedule-file PATH`, `--source-file PATH`, `--league nfl|cfb|both` (defaults to `schedule.league_filter`), `--offline`. For fake-player tests, `play --once` starts one process and waits for it to exit.
 
 ## State locations
 
@@ -65,16 +44,19 @@ The default config is written to `config.yaml` on first run. Aggregator discover
 
 ## Documentation
 
-- `docs/schedule.md`: schedule fetching, caching, local CSV behavior, view modes, board, and the RedZone time window.
+- `docs/schedule.md`: schedule fetching, caching, local CSV behavior, league filter, view modes, board, and the RedZone time window.
 - `docs/source-file.md`: local YAML source schema, channel entries, validation rules, and ranking.
 - `docs/aggregators.md`: ranked aggregator registry, supported entries, unsupported reasons, and session handoff.
 - `docs/site-research.md`: redacted site profiles and bounded static-HTML research evidence.
 - `docs/playback.md`: player allowlist, process handling, and native multi-display placement.
 - `docs/team-assets.md`: team colors, logos, and wordmarks from the nflverse dataset.
 - `TESTING.md`: test philosophy, conventions, and verification commands.
+- `CONTRIBUTING.md`: development, verification, and PR/release workflow.
 - `examples/source.example.yaml`: safe schema example with placeholder-only stream URLs.
 
-## Verification
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow. Quick verification:
 
 ```sh
 cargo fmt --all -- --check
@@ -82,7 +64,6 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 bash scripts/verify-audit.sh
 cargo deny check
-openspec validate v0-1-3-aggregator-discovery --strict
 git diff --check
 ```
 
@@ -102,10 +83,8 @@ Open the macOS `.dmg`, drag `Stream Hub.app` to Applications, then launch it. Th
 
 For verification without publishing, dispatch the Release workflow manually and leave `publish` as `false`; it builds and uploads workflow artifacts only. Use `publish: draft` with an existing `tag` to create a draft release.
 
+Versioning note: releases use three-part versions (`x.y.z`). The release workflow takes the version from the tag name (`vX.Y.Z`) for tagged builds.
+
 ## OpenSpec
 
-Behavior changes follow OpenSpec deltas under `openspec/changes`. Add or update scenarios before changing behavior. When the OpenSpec CLI is available, validate with:
-
-```sh
-openspec validate v0-1-3-aggregator-discovery --strict
-```
+Behavior changes follow OpenSpec deltas under `openspec/changes`. Add or update scenarios before changing behavior. When the OpenSpec CLI is available, validate with `openspec validate <change-id> --strict`.
