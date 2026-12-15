@@ -62,6 +62,7 @@ mod shell_app {
             attempts: Arc<Mutex<Vec<LaunchRequest>>>,
             stop_calls: Arc<Mutex<Vec<String>>>,
             failures: Arc<Mutex<BTreeMap<String, String>>>,
+            finished: Arc<Mutex<Vec<String>>>,
         }
 
         impl TestLauncher {
@@ -78,6 +79,10 @@ mod shell_app {
 
             pub fn stop_calls(&self) -> Vec<String> {
                 self.stop_calls.lock().unwrap().clone()
+            }
+
+            pub fn finish_stream(&self, stream_id: &str) {
+                self.finished.lock().unwrap().push(stream_id.to_owned());
             }
         }
 
@@ -99,6 +104,10 @@ mod shell_app {
             fn stop(&self, stream_id: &str) -> Result<(), String> {
                 self.stop_calls.lock().unwrap().push(stream_id.to_owned());
                 Ok(())
+            }
+
+            fn finished(&self) -> Vec<String> {
+                std::mem::take(&mut *self.finished.lock().unwrap())
             }
         }
 

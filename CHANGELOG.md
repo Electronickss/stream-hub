@@ -8,6 +8,7 @@
 ### Fixed
 - Corrected release version metadata to use `0.2.2` (no fourth version digit).
 - Updated documentation for the league filter and current release workflow behavior.
+- Cleared finished external player sessions from the control window so stopped/ended streams no longer appear active.
 
 ## [0.2.1] - 2026-12-06
 

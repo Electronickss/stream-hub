@@ -260,6 +260,10 @@ impl PlayerLauncher for CorePlayerLauncher {
             .stop(stream_id)
             .map_err(|error| error.to_string())
     }
+
+    fn finished(&self) -> Vec<String> {
+        self.manager.finished()
+    }
 }
 
 pub fn validate_source_input(input: &str) -> Result<Option<PathBuf>, String> {
@@ -2437,12 +2441,31 @@ impl App {
             self.status = format!("Could not stop {stream_id}: {error}");
             return;
         }
+        self.clear_active_stream(stream_id);
+        self.status = format!("Stopped {stream_id}");
+    }
+
+    fn clear_active_stream(&mut self, stream_id: &str) {
         self.active.remove(stream_id);
         self.layout_state
             .records
             .retain(|record| record.stream_id != stream_id);
         let _ = layout::save_state(&self.layout_state);
-        self.status = format!("Stopped {stream_id}");
+    }
+
+    fn reap_finished_players(&mut self) {
+        let finished = self.launcher.finished();
+        if finished.is_empty() {
+            return;
+        }
+        for stream_id in &finished {
+            self.clear_active_stream(stream_id);
+        }
+        if finished.len() == 1 {
+            self.status = format!("Stream ended: {}", finished[0]);
+        } else {
+            self.status = format!("{} streams ended", finished.len());
+        }
     }
 
     fn upsert_layout_record(
@@ -2778,6 +2801,7 @@ impl eframe::App for App {
         self.poll_warm();
         self.check_auto_warm(now);
         self.poll_pending_click();
+        self.reap_finished_players();
         self.check_display_topology(frame);
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Games");
