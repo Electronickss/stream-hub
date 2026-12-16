@@ -958,7 +958,8 @@ mod tests {
     #[test]
     fn parse_team_assets_accepts_cfb_style_columns() {
         let csv = b"school,abbreviation,color,alt_color,logo\nIowa State,ISU,822433,F1BE48,https://a.espncdn.com/i/teamlogos/ncaa/500/66.png\n";
-        let (rows, warnings) = parse_team_assets(csv).unwrap();
+        let (rows, warnings) =
+            parse_team_assets_with_options(csv, MAX_CFB_TEAM_ASSET_ROWS, true).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].abbreviation, "ISU");
         assert_eq!(rows[0].team_name, "Iowa State");
