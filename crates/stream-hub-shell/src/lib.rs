@@ -879,7 +879,7 @@ fn render_team_chip(
         if let Some(wordmark) = wordmark {
             ui.add(egui::Image::from_texture(&wordmark).max_size(egui::vec2(80.0, 22.0)));
         }
-        let text = team_label_text(&abbreviation);
+        let text = team_label_text(abbreviation);
         if let Some(color) = color.and_then(|value| color32_from_hex(&value)) {
             ui.colored_label(color, text);
         } else {
@@ -1271,7 +1271,7 @@ fn write_warm_records(records: Vec<WarmRecord>, now: DateTime<Utc>) -> Result<()
 fn monitor_name_guess(width: u32, height: u32, primary: bool) -> String {
     let aspect = width as f32 / height.max(1) as f32;
     let (kind, detail) =
-        if primary && width >= 2500 && width <= 3200 && height >= 1500 && height <= 2100 {
+        if primary && (2500..=3200).contains(&width) && (1500..=2100).contains(&height) {
             ("Built-in Retina display", None)
         } else if primary && width <= 2000 && height <= 1300 {
             ("Built-in display", None)
