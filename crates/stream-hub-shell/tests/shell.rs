@@ -2120,7 +2120,7 @@ fn matchup_identity_uses_full_team_names() {
     let assets = named_assets(&[("KC", "Kansas City Chiefs"), ("BAL", "Baltimore Ravens")]);
     assert_eq!(
         stream_hub_shell::matchup_identity_text("KC", "BAL", &assets),
-        "Kansas City Chiefs at Baltimore Ravens"
+        "Away: Kansas City Chiefs  @  Home: Baltimore Ravens"
     );
 }
 

@@ -340,10 +340,57 @@ pub fn team_identity_text(abbreviation: &str, assets: &TeamAssets) -> String {
 
 pub fn matchup_identity_text(away: &str, home: &str, assets: &TeamAssets) -> String {
     format!(
-        "{} at {}",
+        "Away: {}  @  Home: {}",
         team_identity_text(away, assets),
         team_identity_text(home, assets)
     )
+}
+
+fn logo_lookup_key(abbreviation: &str, assets: &TeamAssets) -> String {
+    let normalized = team_assets::normalize_abbreviation(abbreviation);
+    if assets.get(&normalized).is_some() {
+        return normalized;
+    }
+    let compact: String = normalized
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if !compact.is_empty() && assets.get(&compact).is_some() {
+        return compact;
+    }
+    let alias = match compact.as_str() {
+        "WSU" => "WASHST",
+        "WASH" => "WASH",
+        "UW" => "WASH",
+        "NCCU" | "NCCENTRAL" => "NCCU",
+        "UCONN" => "CONN",
+        "MASS" => "UMASS",
+        "OLE" | "OLEMISS" => "MISS",
+        "MIAMIOH" => "M-OH",
+        "MIAMI" => "MIA",
+        "PITT" => "PITT",
+        "NCST" | "NCSU" => "NCST",
+        "TAMU" => "TA&M",
+        "HOU" => "HOU",
+        _ => compact.as_str(),
+    };
+    if !alias.is_empty() && assets.get(alias).is_some() {
+        return alias.to_owned();
+    }
+    if let Some((key, _)) = assets.teams.iter().find(|(key, asset)| {
+        let key_compact: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if key_compact == compact {
+            return true;
+        }
+        let name_compact: String = team_assets::normalize_abbreviation(&asset.team_name)
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        !compact.is_empty() && name_compact == compact
+    }) {
+        return key.clone();
+    }
+    normalized
 }
 
 pub fn assets_with_aliases(assets: &TeamAssets) -> TeamAssets {
@@ -819,12 +866,12 @@ fn render_team_chip(
     texture_cache: &mut HashMap<String, egui::TextureHandle>,
     abbreviation: &str,
 ) {
-    let abbreviation = team_assets::normalize_abbreviation(abbreviation);
+    let key = logo_lookup_key(abbreviation, assets);
     let color = assets
-        .get(&abbreviation)
+        .get(&key)
         .and_then(|asset| asset.primary_color.clone());
-    let logo = texture_for_asset(ui.ctx(), assets, &abbreviation, "logo", texture_cache);
-    let wordmark = texture_for_asset(ui.ctx(), assets, &abbreviation, "wordmark", texture_cache);
+    let logo = texture_for_asset(ui.ctx(), assets, &key, "logo", texture_cache);
+    let wordmark = texture_for_asset(ui.ctx(), assets, &key, "wordmark", texture_cache);
     ui.horizontal(|ui| {
         if let Some(logo) = logo {
             ui.add(egui::Image::from_texture(&logo).max_size(egui::vec2(22.0, 22.0)));
@@ -866,8 +913,14 @@ pub fn render_game_grid<F>(
                         ui.group(|ui| {
                             ui.set_min_width(grid_card_width());
                             ui.vertical(|ui| {
-                                render_team_chip(ui, assets, texture_cache, &game.away_team);
-                                render_team_chip(ui, assets, texture_cache, &game.home_team);
+                                ui.horizontal(|ui| {
+                                    ui.small("Away");
+                                    render_team_chip(ui, assets, texture_cache, &game.away_team);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.small("Home");
+                                    render_team_chip(ui, assets, texture_cache, &game.home_team);
+                                });
                                 if ui.button(grid_card_label(game)).clicked() {
                                     on_action(GridAction::Watch(game.game_id.clone()));
                                 }
@@ -1215,6 +1268,61 @@ fn write_warm_records(records: Vec<WarmRecord>, now: DateTime<Utc>) -> Result<()
         .map_err(|error| error.to_string())
 }
 
+fn monitor_name_guess(width: u32, height: u32, primary: bool) -> String {
+    let aspect = width as f32 / height.max(1) as f32;
+    let (kind, detail) =
+        if primary && width >= 2500 && width <= 3200 && height >= 1500 && height <= 2100 {
+            ("Built-in Retina display", None)
+        } else if primary && width <= 2000 && height <= 1300 {
+            ("Built-in display", None)
+        } else if width >= 3400 {
+            ("Ultrawide display", Some("ultrawide class"))
+        } else if (width == 2560 && height == 1440) || (width == 3440 && height == 1440) {
+            ("External display", Some("1440p class"))
+        } else if width >= 2560 && height >= 1440 {
+            ("External display", Some("QHD class"))
+        } else if width >= 1920 && height >= 1080 {
+            ("HD display", Some("1080p class"))
+        } else if width >= 1280 {
+            ("Laptop/compact display", None)
+        } else {
+            ("Display", None)
+        };
+    let orientation = if aspect < 0.95 {
+        Some("portrait")
+    } else if aspect > 2.1 && detail != Some("ultrawide class") {
+        Some("ultrawide")
+    } else {
+        None
+    };
+    match (detail, orientation) {
+        (Some(d), Some(o)) => format!("{kind} ({d}, {o})"),
+        (Some(d), None) => format!("{kind} ({d})"),
+        (None, Some(o)) => format!("{kind} ({o})"),
+        (None, None) => kind.to_owned(),
+    }
+}
+
+fn display_label(display: &Display, _index: usize) -> String {
+    let raw = display.name.trim();
+    let looks_generic = raw.is_empty()
+        || raw.eq_ignore_ascii_case("unknown")
+        || raw.to_ascii_lowercase().starts_with("display ");
+    let base = if looks_generic {
+        monitor_name_guess(display.width, display.height, display.primary)
+    } else if display.primary && !raw.to_ascii_lowercase().contains("primary") {
+        format!("{raw} (primary)")
+    } else {
+        raw.to_owned()
+    };
+    let primary = if display.primary && !base.to_ascii_lowercase().contains("primary") {
+        " • primary"
+    } else {
+        ""
+    };
+    format!("{base} [{}x{}]{primary}", display.width, display.height)
+}
+
 fn displays_from_frame(frame: &eframe::Frame) -> Vec<Display> {
     let Some(window) = frame.winit_window() else {
         return Vec::new();
@@ -1226,16 +1334,16 @@ fn displays_from_frame(frame: &eframe::Frame) -> Vec<Display> {
         .map(|(index, monitor)| {
             let size = monitor.size();
             let position = monitor.position();
+            let primary_flag = primary.as_ref() == Some(&monitor);
+            let fallback = monitor_name_guess(size.width, size.height, primary_flag);
             Display {
                 id: format!("display-{index}"),
-                name: monitor
-                    .name()
-                    .unwrap_or_else(|| format!("Display {}", index + 1)),
+                name: monitor.name().unwrap_or(fallback),
                 x: position.x,
                 y: position.y,
                 width: size.width,
                 height: size.height,
-                primary: primary.as_ref() == Some(&monitor),
+                primary: primary_flag,
             }
         })
         .collect()
@@ -2666,9 +2774,18 @@ impl App {
         egui::ScrollArea::vertical()
             .max_height(320.0)
             .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Away");
+                    ui.strong("Home");
+                    ui.label("Matchup");
+                });
+                ui.separator();
                 for game in games {
                     ui.horizontal(|ui| {
+                        ui.label("Away");
                         self.team_chip(ui, &game.away_team);
+                        ui.separator();
+                        ui.label("Home");
                         self.team_chip(ui, &game.home_team);
                         if ui.button(game_summary_text(&game)).clicked() {
                             self.watch_game(&game.game_id);
@@ -2701,8 +2818,14 @@ impl App {
             return;
         };
         ui.horizontal(|ui| {
-            self.team_chip(ui, &game.away_team);
-            self.team_chip(ui, &game.home_team);
+            ui.vertical(|ui| {
+                ui.small("Away");
+                self.team_chip(ui, &game.away_team);
+            });
+            ui.vertical(|ui| {
+                ui.small("Home");
+                self.team_chip(ui, &game.home_team);
+            });
         });
         let assets = self.assets.clone();
         ui.label(matchup_identity_text(
@@ -2800,8 +2923,12 @@ impl App {
                                 .cloned()
                         {
                             let mut texture_cache = std::mem::take(&mut self.texture_cache);
-                            render_team_chip(ui, &assets, &mut texture_cache, &game.away_team);
-                            render_team_chip(ui, &assets, &mut texture_cache, &game.home_team);
+                            ui.horizontal(|ui| {
+                                ui.label("Away");
+                                render_team_chip(ui, &assets, &mut texture_cache, &game.away_team);
+                                ui.label("Home");
+                                render_team_chip(ui, &assets, &mut texture_cache, &game.home_team);
+                            });
                             self.texture_cache = texture_cache;
                         }
                     });
@@ -2925,19 +3052,23 @@ impl eframe::App for App {
                 .selected_text(
                     self.displays
                         .iter()
-                        .find(|display| display.id == self.selected_display)
-                        .map(|display| display.name.as_str())
-                        .unwrap_or("unknown"),
+                        .enumerate()
+                        .find(|(_, display)| display.id == self.selected_display)
+                        .map(|(index, display)| display_label(display, index))
+                        .unwrap_or_else(|| "No display detected".to_owned()),
                 )
                 .show_ui(ui, |ui| {
-                    for id in &target_display_ids {
+                    for (index, id) in target_display_ids.iter().enumerate() {
                         let name = self
                             .displays
                             .iter()
                             .find(|display| &display.id == id)
-                            .map(|display| display.name.as_str())
-                            .unwrap_or(id.as_str());
-                        if ui.selectable_label(self.selected_display == *id, name).clicked() {
+                            .map(|display| display_label(display, index))
+                            .unwrap_or_else(|| id.clone());
+                        if ui
+                            .selectable_label(self.selected_display == *id, name.clone())
+                            .clicked()
+                        {
                             self.selected_display = id.clone();
                         }
                     }
@@ -3034,19 +3165,23 @@ impl eframe::App for App {
                     .selected_text(
                         self.displays
                             .iter()
-                            .find(|display| display.id == assigned)
-                            .map(|display| display.name.as_str())
-                            .unwrap_or("unknown"),
+                            .enumerate()
+                            .find(|(_, display)| display.id == assigned)
+                            .map(|(index, display)| display_label(display, index))
+                            .unwrap_or_else(|| "No display detected".to_owned()),
                     )
                     .show_ui(ui, |ui| {
-                        for id in &display_ids {
+                        for (index, id) in display_ids.iter().enumerate() {
                             let name = self
                                 .displays
                                 .iter()
                                 .find(|display| &display.id == id)
-                                .map(|display| display.name.as_str())
-                                .unwrap_or(id.as_str());
-                            if ui.selectable_label(assigned == *id, name).clicked() {
+                                .map(|display| display_label(display, index))
+                                .unwrap_or_else(|| id.clone());
+                            if ui
+                                .selectable_label(assigned == *id, name.clone())
+                                .clicked()
+                            {
                                 self.assign_display(&stream_id, id);
                             }
                         }
@@ -3143,16 +3278,59 @@ pub async fn load_data_with_services(
         ));
     }
     let assets = if config.assets.enabled {
-        let http = team_assets::ReqwestTeamAssetsHttpClient::new(std::time::Duration::from_secs(
-            config.schedule.timeout_seconds,
-        ))
-        .map_err(|error| error.to_string())?;
-        let provider = team_assets::NflTeamAssetsProvider::with_defaults(
-            http,
-            config::cache_dir(),
-            config.schedule.clone(),
-        );
-        provider.fetch().await.map_err(|error| error.to_string())?
+        let timeout = std::time::Duration::from_secs(config.schedule.timeout_seconds);
+        let mut merged = empty_assets();
+        let mut any_success = false;
+        let leagues = match config.schedule.league_filter {
+            stream_hub_core::config::LeagueFilter::Nfl => vec!["nfl"],
+            stream_hub_core::config::LeagueFilter::Cfb => vec!["cfb"],
+            stream_hub_core::config::LeagueFilter::Both => vec!["nfl", "cfb"],
+        };
+        for league in leagues {
+            let http = team_assets::ReqwestTeamAssetsHttpClient::new(timeout)
+                .map_err(|error| error.to_string())?;
+            let provider = match league {
+                "cfb" => team_assets::CsvTeamAssetsProvider::cfb_defaults(
+                    http,
+                    config::cache_dir(),
+                    config.schedule.clone(),
+                ),
+                _ => team_assets::CsvTeamAssetsProvider::nfl_defaults(
+                    http,
+                    config::cache_dir(),
+                    config.schedule.clone(),
+                ),
+            };
+            match provider.fetch().await {
+                Ok(fetched) => {
+                    any_success = true;
+                    merged.fetched_at = if merged.teams.is_empty() {
+                        fetched.fetched_at
+                    } else {
+                        merged.fetched_at.min(fetched.fetched_at)
+                    };
+                    merged.served_from_cache |= fetched.served_from_cache;
+                    merged.cache_state = match (merged.cache_state, fetched.cache_state) {
+                        (CacheState::Stale, _) | (_, CacheState::Stale) => CacheState::Stale,
+                        (CacheState::Fresh, _) | (_, CacheState::Fresh) => CacheState::Fresh,
+                        _ => CacheState::Uncached,
+                    };
+                    merged.warnings.extend(fetched.warnings);
+                    for (key, value) in fetched.teams {
+                        merged.teams.entry(key).or_insert(value);
+                    }
+                }
+                Err(error) => merged
+                    .warnings
+                    .push(format!("{league} team assets unavailable: {error}")),
+            }
+        }
+        if !any_success && merged.teams.is_empty() {
+            merged
+                .warnings
+                .push("team abbreviations will be shown without images".to_owned());
+        }
+        merged
     } else {
         let mut disabled = empty_assets();
         disabled
@@ -3235,6 +3413,33 @@ mod tests {
     #[test]
     fn displays_from_headless_frame_are_empty() {
         assert!(displays_from_frame(&eframe::Frame::_new_kittest()).is_empty());
+    }
+
+    #[test]
+    fn monitor_name_guess_labels_common_sizes() {
+        assert_eq!(
+            monitor_name_guess(3024, 1964, true),
+            "Built-in Retina display"
+        );
+        assert_eq!(
+            monitor_name_guess(1920, 1080, false),
+            "HD display (1080p class)"
+        );
+    }
+
+    #[test]
+    fn display_label_includes_primary_and_geometry() {
+        let display = Display {
+            id: "d1".into(),
+            name: String::new(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            primary: false,
+        };
+        assert!(display_label(&display, 0).contains("2560x1440"));
+        assert!(display_label(&display, 0).contains("External"));
     }
 
     #[test]

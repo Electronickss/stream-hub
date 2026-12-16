@@ -18,8 +18,9 @@ use crate::schedule::CacheState;
 
 const NFL_TEAMS_URL: &str =
     "https://github.com/nflverse/nflverse-data/releases/download/teams/teams_colors_logos.csv";
-pub const CACHE_VERSION: u32 = 1;
-pub const MAX_TEAM_ASSET_ROWS: usize = 128;
+const CFB_TEAMS_URL: &str = "https://raw.githubusercontent.com/sportsdataverse/cfbfastR-data/main/teams/teams_colors_logos.csv";
+pub const CACHE_VERSION: u32 = 5;
+pub const MAX_TEAM_ASSET_ROWS: usize = 4096;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_IMAGE_DOWNLOADS: usize = 8;
 const ALLOWED_ASSET_HOSTS: [&str; 6] = [
@@ -270,14 +271,17 @@ struct CacheEntry {
 }
 
 #[derive(Debug, Clone)]
-pub struct NflTeamAssetsProvider<C> {
+pub struct CsvTeamAssetsProvider<C> {
+    dataset_name: String,
     dataset_url: String,
     http: C,
     cache_root: PathBuf,
     settings: ScheduleConfig,
 }
 
-impl<C> NflTeamAssetsProvider<C>
+pub type NflTeamAssetsProvider<C> = CsvTeamAssetsProvider<C>;
+
+impl<C> CsvTeamAssetsProvider<C>
 where
     C: TeamAssetsHttpClient,
 {
@@ -287,7 +291,18 @@ where
         cache_root: PathBuf,
         settings: ScheduleConfig,
     ) -> Self {
+        Self::new_named("nfl", dataset_url, http, cache_root, settings)
+    }
+
+    pub fn new_named(
+        dataset_name: impl Into<String>,
+        dataset_url: impl Into<String>,
+        http: C,
+        cache_root: PathBuf,
+        settings: ScheduleConfig,
+    ) -> Self {
         Self {
+            dataset_name: dataset_name.into(),
             dataset_url: dataset_url.into(),
             http,
             cache_root,
@@ -296,11 +311,19 @@ where
     }
 
     pub fn with_defaults(http: C, cache_root: PathBuf, settings: ScheduleConfig) -> Self {
-        Self::new(NFL_TEAMS_URL, http, cache_root, settings)
+        Self::nfl_defaults(http, cache_root, settings)
+    }
+
+    pub fn nfl_defaults(http: C, cache_root: PathBuf, settings: ScheduleConfig) -> Self {
+        Self::new_named("nfl", NFL_TEAMS_URL, http, cache_root, settings)
+    }
+
+    pub fn cfb_defaults(http: C, cache_root: PathBuf, settings: ScheduleConfig) -> Self {
+        Self::new_named("cfb", CFB_TEAMS_URL, http, cache_root, settings)
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.cache_root.join("team-assets")
+        self.cache_root.join("team-assets").join(&self.dataset_name)
     }
 
     fn dataset_cache_path(&self) -> PathBuf {
@@ -459,15 +482,63 @@ where
         fs_create_dir_all(&self.image_dir())
             .unwrap_or_else(|error| warnings.push(error.to_string()));
         let mut unique_jobs: BTreeMap<(String, &'static str), ImageJob<'_>> = BTreeMap::new();
+        let mut alias_rows: Vec<(String, String, Option<String>)> = Vec::new();
+        let prefer = |row: &TeamAssetRow, current: &ImageJob<'_>| {
+            fn preferred_school(abbr: &str) -> Option<&'static str> {
+                match abbr {
+                    "ALA" => Some("alabama"),
+                    "APP" => Some("appalachian state"),
+                    "ARK" => Some("arkansas"),
+                    "CAL" => Some("california"),
+                    "CON" | "UCONN" => Some("connecticut"),
+                    "COR" => Some("cornell"),
+                    "DEL" => Some("delaware"),
+                    "DSU" => Some("delaware state"),
+                    "FAU" => Some("florida atlantic"),
+                    "FOR" => Some("fordham"),
+                    "MASS" | "UMASS" => Some("umass"),
+                    "MSU" => Some("michigan state"),
+                    "OSU" => Some("ohio state"),
+                    "SC" => Some("south carolina"),
+                    "TENN" => Some("tennessee"),
+                    "WIS" => Some("wisconsin"),
+                    "M-OH" => Some("miami"),
+                    "TROY" => Some("troy"),
+                    _ => None,
+                }
+            }
+            fn score(row_has_logo: bool, name: &str, abbr: &str) -> (u8, u8, u8, usize) {
+                let has_real_name = (name != abbr) as u8;
+                let preferred = preferred_school(abbr)
+                    .is_some_and(|want| name.to_ascii_lowercase().contains(want))
+                    as u8;
+                let no_paren = (!name.contains('(')) as u8;
+                (
+                    preferred,
+                    row_has_logo as u8,
+                    has_real_name,
+                    (no_paren as usize) * 10 + usize::from(name.len() < 28),
+                )
+            }
+            let row_score = score(row.logo_url.is_some(), &row.team_name, &row.abbreviation);
+            let cur_score = score(
+                current.url.is_some(),
+                &current.team_name,
+                &current.abbreviation,
+            );
+            row_score > cur_score
+        };
         for (row_index, row) in rows.iter().enumerate() {
+            let alias_key = normalize_key(&row.team_name);
+            if !alias_key.is_empty() {
+                alias_rows.push((alias_key, row.abbreviation.clone(), row.logo_url.clone()));
+            }
             for (kind_index, kind, url) in [
                 (0usize, "logo", row.logo_url.as_deref()),
                 (1usize, "wordmark", row.wordmark_url.as_deref()),
             ] {
                 let key = (row.abbreviation.clone(), kind);
-                let replace = unique_jobs
-                    .get(&key)
-                    .is_some_and(|job| job.url.is_none() && url.is_some());
+                let replace = unique_jobs.get(&key).is_some_and(|job| prefer(row, job));
                 if !unique_jobs.contains_key(&key) || replace {
                     unique_jobs.insert(
                         key,
@@ -555,6 +626,20 @@ where
                 team.wordmark = path;
             }
         }
+        // Allow schedule names/aliases to resolve to loaded CFB/NFL assets.
+        let mut alias_rows_sorted = alias_rows;
+        alias_rows_sorted.sort();
+        alias_rows_sorted.dedup();
+        for (alias, abbr, _logo_url) in alias_rows_sorted {
+            if teams.contains_key(&alias) {
+                continue;
+            }
+            if let Some(asset) = teams.get(&abbr) {
+                let mut alias_asset = asset.clone();
+                alias_asset.abbreviation = alias.clone();
+                teams.insert(alias, alias_asset);
+            }
+        }
         teams
     }
 
@@ -620,9 +705,10 @@ pub fn is_allowed_asset_host(url: &str) -> bool {
     if parsed.scheme() != "https" {
         return false;
     }
-    parsed
-        .host_str()
-        .is_some_and(|host| ALLOWED_ASSET_HOSTS.contains(&host.to_ascii_lowercase().as_str()))
+    parsed.host_str().is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        ALLOWED_ASSET_HOSTS.contains(&host.as_str()) || host.ends_with(".espncdn.com")
+    })
 }
 
 pub fn normalize_abbreviation(abbreviation: &str) -> String {
@@ -638,6 +724,13 @@ fn normalize_color(value: &str) -> Option<String> {
         return None;
     }
     Some(format!("#{trimmed}"))
+}
+
+fn normalize_key(value: &str) -> String {
+    normalize_abbreviation(value)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
 }
 
 fn asset_filename(abbreviation: &str, kind: &str) -> String {
@@ -657,13 +750,20 @@ pub fn parse_team_assets(
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, source.to_string()),
     })?;
     let headers = headers.clone();
-    let required = ["team_abbr", "team_name", "team_color", "team_color2"];
-    for column in required {
-        if !headers.iter().any(|header| header == column) {
-            return Err(TeamAssetsError::MissingColumn {
-                column: column.to_owned(),
-            });
-        }
+    let has_abbr = ["team_abbr", "abbreviation", "school_abbrev", "abbr"]
+        .iter()
+        .any(|c| headers.iter().any(|h| h == *c));
+    let has_name = ["team_name", "school", "name"]
+        .iter()
+        .any(|c| headers.iter().any(|h| h == *c));
+    if !has_abbr || !has_name {
+        return Err(TeamAssetsError::MissingColumn {
+            column: if !has_abbr {
+                "team_abbr/abbreviation".to_owned()
+            } else {
+                "team_name/school".to_owned()
+            },
+        });
     }
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
@@ -683,8 +783,9 @@ pub fn parse_team_assets(
             }
         };
         let column = |name: &str| headers.iter().position(|header| header == name);
+        let col_any = |names: &[&str]| names.iter().find_map(|name| column(name));
         let abbreviation = normalize_abbreviation(
-            column("team_abbr")
+            col_any(&["team_abbr", "abbreviation", "school_abbrev", "abbr"])
                 .and_then(|index| record.get(index))
                 .unwrap_or_default()
                 .trim(),
@@ -695,7 +796,7 @@ pub fn parse_team_assets(
             ));
             continue;
         }
-        let team_name = column("team_name")
+        let team_name = col_any(&["team_name", "school", "name"])
             .and_then(|index| record.get(index))
             .unwrap_or_default()
             .trim()
@@ -705,22 +806,21 @@ pub fn parse_team_assets(
                 "team {abbreviation} has no name; using the abbreviation"
             ));
         }
-        let primary_color = normalize_color(
-            column("team_color")
-                .and_then(|index| record.get(index))
-                .unwrap_or_default(),
-        );
-        if primary_color.is_none() {
+        let primary_raw = col_any(&["team_color", "color", "primary_color"])
+            .and_then(|index| record.get(index))
+            .unwrap_or_default();
+        let primary_color = normalize_color(primary_raw);
+        if primary_color.is_none() && !primary_raw.trim().is_empty() {
             warnings.push(format!("team {abbreviation} has no valid primary color"));
         }
         let secondary_color = normalize_color(
-            column("team_color2")
+            col_any(&["team_color2", "alt_color", "secondary_color"])
                 .and_then(|index| record.get(index))
                 .unwrap_or_default(),
         );
         let logo_candidates = [
-            column("team_logo_espn").and_then(|index| record.get(index)),
-            column("team_logo_wikipedia").and_then(|index| record.get(index)),
+            col_any(&["team_logo_espn", "logo", "logos[0]"]).and_then(|index| record.get(index)),
+            col_any(&["team_logo_wikipedia", "logo_url"]).and_then(|index| record.get(index)),
         ];
         let logo_url = first_allowed_url(logo_candidates);
         if logo_url.is_none()
@@ -730,7 +830,7 @@ pub fn parse_team_assets(
         {
             warnings.push(format!("team {abbreviation} logo host is not allowed"));
         }
-        let wordmark_candidate = column("team_wordmark")
+        let wordmark_candidate = col_any(&["team_wordmark", "wordmark"])
             .and_then(|index| record.get(index))
             .map(str::trim)
             .filter(|url| !url.is_empty());
@@ -757,13 +857,34 @@ pub fn parse_team_assets(
     Ok((rows, warnings))
 }
 
+fn normalize_asset_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Ok(parsed) = Url::parse(trimmed) {
+        if parsed.scheme() == "http"
+            && parsed
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("a.espncdn.com"))
+        {
+            let mut upgraded = parsed;
+            upgraded.set_scheme("https").ok()?;
+            upgraded.to_string()
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        return None;
+    };
+    is_allowed_asset_host(&candidate).then_some(candidate)
+}
+
 fn first_allowed_url<'a>(candidates: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
     candidates
         .into_iter()
         .flatten()
-        .map(str::trim)
-        .find(|url| is_allowed_asset_host(url))
-        .map(str::to_owned)
+        .find_map(normalize_asset_url)
 }
 
 fn fs_read(path: &Path) -> Result<Vec<u8>, TeamAssetsError> {
@@ -785,4 +906,38 @@ fn fs_create_dir_all(path: &Path) -> Result<(), TeamAssetsError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_team_assets_accepts_cfb_style_columns() {
+        let csv = b"school,abbreviation,color,alt_color,logo\nIowa State,ISU,822433,F1BE48,https://a.espncdn.com/i/teamlogos/ncaa/500/66.png\n";
+        let (rows, warnings) = parse_team_assets(csv).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].abbreviation, "ISU");
+        assert_eq!(rows[0].team_name, "Iowa State");
+        assert_eq!(rows[0].primary_color.as_deref(), Some("#822433"));
+        assert_eq!(
+            rows[0].logo_url.as_deref(),
+            Some("https://a.espncdn.com/i/teamlogos/ncaa/500/66.png")
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn normalize_asset_url_upgrades_espncdn_http_to_https() {
+        assert_eq!(
+            normalize_asset_url("http://a.espncdn.com/i/teamlogos/ncaa/500/66.png").as_deref(),
+            Some("https://a.espncdn.com/i/teamlogos/ncaa/500/66.png")
+        );
+        assert!(!is_allowed_asset_host(
+            "http://a.espncdn.com/i/teamlogos/ncaa/500/66.png"
+        ));
+        assert!(is_allowed_asset_host(
+            "https://a.espncdn.com/i/teamlogos/ncaa/500/66.png"
+        ));
+    }
 }
