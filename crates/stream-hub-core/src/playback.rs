@@ -230,6 +230,31 @@ impl PlayerManager {
         self.players.lock().unwrap().keys().cloned().collect()
     }
 
+    pub fn finished(&self) -> Vec<String> {
+        let mut players = self.players.lock().unwrap();
+        let mut finished = Vec::new();
+        let ids: Vec<String> = players.keys().cloned().collect();
+        for id in ids {
+            let Some(process) = players.get_mut(&id) else {
+                continue;
+            };
+            match process.child.try_wait() {
+                Ok(Some(_)) => finished.push(id),
+                Ok(None) => {}
+                Err(_) => finished.push(id),
+            }
+        }
+        for id in &finished {
+            if let Some(process) = players.remove(id) {
+                remove_stale_endpoint(&process.endpoint);
+                if let Some(path) = &process.header_file {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        finished
+    }
+
     pub fn stop_all(&self) {
         let ids = self.running();
         for id in ids {

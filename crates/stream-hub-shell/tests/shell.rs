@@ -62,6 +62,7 @@ mod shell_app {
             attempts: Arc<Mutex<Vec<LaunchRequest>>>,
             stop_calls: Arc<Mutex<Vec<String>>>,
             failures: Arc<Mutex<BTreeMap<String, String>>>,
+            finished: Arc<Mutex<Vec<String>>>,
         }
 
         impl TestLauncher {
@@ -78,6 +79,10 @@ mod shell_app {
 
             pub fn stop_calls(&self) -> Vec<String> {
                 self.stop_calls.lock().unwrap().clone()
+            }
+
+            pub fn finish_stream(&self, stream_id: &str) {
+                self.finished.lock().unwrap().push(stream_id.to_owned());
             }
         }
 
@@ -99,6 +104,10 @@ mod shell_app {
             fn stop(&self, stream_id: &str) -> Result<(), String> {
                 self.stop_calls.lock().unwrap().push(stream_id.to_owned());
                 Ok(())
+            }
+
+            fn finished(&self) -> Vec<String> {
+                std::mem::take(&mut *self.finished.lock().unwrap())
             }
         }
 
@@ -349,6 +358,10 @@ mod shell_app {
             let config_saver: Arc<dyn DefaultConfigSaver> = Arc::new(services.config_saver.clone());
             let url_opener: Arc<dyn UrlOpener> = Arc::new(services.url_opener.clone());
             let warm_runner: Arc<dyn WarmDiscoveryRunner> = Arc::new(services.warm_runner.clone());
+            let device_capability =
+                stream_hub_core::device_capability::DeviceCapability::new(&config.player);
+            let selection_policy =
+                stream_hub_core::adaptive_selection::SelectionPolicy::new(&config);
             App {
                 runtime: tokio::runtime::Runtime::new().unwrap(),
                 config,
@@ -397,6 +410,11 @@ mod shell_app {
                 session_status: "no session stored".into(),
                 choose_stream_mode: false,
                 chosen_stream_id: None,
+                device_capability,
+                network_capability: stream_hub_core::network_capability::NetworkCapability::new(),
+                stream_telemetry: stream_hub_core::stream_telemetry::StreamTelemetry::default(),
+                selection_policy,
+                last_telemetry_poll: Instant::now(),
             }
         }
 

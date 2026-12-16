@@ -8,4 +8,4 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-stream-hub-shell = { version = "0.1", path = "../../crates/stream-hub-shell" }
+stream-hub-shell = { version = "0.2.2", path = "../../crates/stream-hub-shell" }

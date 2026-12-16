@@ -14,6 +14,8 @@ Integration tests live in:
 - `crates/stream-hub-cli/tests/`
 - `crates/stream-hub-shell/tests/`
 
+See `CONTRIBUTING.md` for the full development/PR workflow.
+
 Unit tests live next to the code they cover. Shell UI tests use `egui_kittest`; network behavior uses fake local HTTP servers and checked-in fixtures.
 
 ## Commands
