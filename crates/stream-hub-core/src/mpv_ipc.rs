@@ -112,15 +112,39 @@ pub fn parse_window_id_response(line: &str, request_id: u64) -> Result<Option<u6
     handle.map(Some).ok_or(MpvIpcError::NoWindow)
 }
 
-pub async fn query_window_id_with_timeout(
+pub fn parse_property_response(
+    line: &str,
+    request_id: u64,
+) -> Result<Option<serde_json::Value>, MpvIpcError> {
+    let Ok(response) = serde_json::from_str::<MpvResponse>(line) else {
+        return Ok(None);
+    };
+    if response.request_id != Some(request_id) {
+        return Ok(None);
+    }
+    if response.error.as_deref() != Some("success") {
+        return Err(MpvIpcError::Request(
+            response.error.unwrap_or_else(|| "missing error".into()),
+        ));
+    }
+    response.data.map(Some).ok_or(MpvIpcError::NoWindow)
+}
+
+async fn query_property_with_timeout(
     endpoint: &str,
+    property: &str,
+    request_id: u64,
     budget: Duration,
-) -> Result<u64, MpvIpcError> {
+) -> Result<serde_json::Value, MpvIpcError> {
     let deadline = Instant::now() + budget;
     let mut stream = connect_with_retry(endpoint, deadline).await?;
-    let request =
-        format!("{{\"command\":[\"get_property\",\"window-id\"],\"request_id\":{REQUEST_ID}}}\n");
-    stream.write_all(request.as_bytes()).await?;
+    let request = serde_json::json!({
+        "command": ["get_property", property],
+        "request_id": request_id,
+    });
+    let mut line = serde_json::to_string(&request)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).await?;
     stream.flush().await?;
 
     let mut buffer = Vec::new();
@@ -133,16 +157,87 @@ pub async fn query_window_id_with_timeout(
             .await
             .map_err(|_| MpvIpcError::Timeout)??;
         if read == 0 {
-            return Err(MpvIpcError::NoWindow);
+            return Err(MpvIpcError::Request("mpv IPC closed".into()));
         }
         buffer.extend_from_slice(&chunk[..read]);
         while let Some(index) = buffer.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=index).collect();
-            let line = String::from_utf8_lossy(&line[..line.len().saturating_sub(1)]);
-            if let Some(handle) = parse_window_id_response(&line, REQUEST_ID)? {
-                return Ok(handle);
+            let raw: Vec<u8> = buffer.drain(..=index).collect();
+            let text = String::from_utf8_lossy(&raw[..raw.len().saturating_sub(1)]);
+            if let Some(value) = parse_property_response(&text, request_id)? {
+                return Ok(value);
             }
         }
+    }
+}
+
+pub async fn query_window_id_with_timeout(
+    endpoint: &str,
+    budget: Duration,
+) -> Result<u64, MpvIpcError> {
+    let data = query_property_with_timeout(endpoint, "window-id", REQUEST_ID, budget).await?;
+    match data {
+        serde_json::Value::Number(number) => number.as_u64().ok_or(MpvIpcError::NoWindow),
+        serde_json::Value::String(value) => value.parse::<u64>().map_err(|_| MpvIpcError::NoWindow),
+        _ => Err(MpvIpcError::NoWindow),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MpvTelemetrySnapshot {
+    pub bitrate_kbps: f64,
+    pub width: u16,
+    pub height: u16,
+    pub frame_rate: f64,
+    pub dropped_frames: u64,
+    pub paused: bool,
+    pub buffering: bool,
+}
+
+pub async fn query_telemetry_with_timeout(
+    endpoint: &str,
+    budget: Duration,
+) -> Result<MpvTelemetrySnapshot, MpvIpcError> {
+    // Keep this cheap: a few properties with a small per-call budget.
+    let bitrate = query_property_with_timeout(endpoint, "video-bitrate", 10, budget)
+        .await
+        .ok();
+    let dropped = query_property_with_timeout(endpoint, "decoder-frame-drop-count", 11, budget)
+        .await
+        .ok();
+    let buffering = query_property_with_timeout(endpoint, "paused-for-cache", 12, budget)
+        .await
+        .ok();
+    Ok(MpvTelemetrySnapshot {
+        bitrate_kbps: number_to_f64(bitrate).unwrap_or(0.0) / 1000.0,
+        width: 0,
+        height: 0,
+        frame_rate: 0.0,
+        dropped_frames: number_to_u64(dropped).unwrap_or(0),
+        paused: false,
+        buffering: bool_value(buffering).unwrap_or(false),
+    })
+}
+
+fn number_to_f64(value: Option<serde_json::Value>) -> Option<f64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn number_to_u64(value: Option<serde_json::Value>) -> Option<u64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn bool_value(value: Option<serde_json::Value>) -> Option<bool> {
+    match value? {
+        serde_json::Value::Bool(v) => Some(v),
+        _ => None,
     }
 }
 
@@ -202,6 +297,25 @@ mod tests {
                 REQUEST_ID
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn mpv_property_parses_numeric_and_bool_values() {
+        let bitrate = r#"{"request_id":10,"error":"success","data":2500000}"#;
+        let dropped = r#"{"request_id":11,"error":"success","data":3}"#;
+        let buffering = r#"{"request_id":12,"error":"success","data":true}"#;
+        assert_eq!(
+            parse_property_response(bitrate, 10).unwrap(),
+            Some(serde_json::json!(2500000))
+        );
+        assert_eq!(
+            parse_property_response(dropped, 11).unwrap(),
+            Some(serde_json::json!(3))
+        );
+        assert_eq!(
+            parse_property_response(buffering, 12).unwrap(),
+            Some(serde_json::json!(true))
         );
     }
 }

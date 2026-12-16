@@ -13,8 +13,10 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, Utc};
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use tokio::runtime::Runtime;
 
+use stream_hub_core::adaptive_selection::SelectionPolicy;
 use stream_hub_core::aggregator::{self, AggregatorRegistry};
 use stream_hub_core::config::{self, Config, LeagueFilter, ViewMode};
+use stream_hub_core::device_capability::DeviceCapability;
 use stream_hub_core::diagnostics;
 use stream_hub_core::discovery::{self, ReqwestDiscoveryHttpClient};
 use stream_hub_core::layout::{
@@ -22,6 +24,7 @@ use stream_hub_core::layout::{
     WindowBackendKind,
 };
 use stream_hub_core::mpv_ipc;
+use stream_hub_core::network_capability::NetworkCapability;
 use stream_hub_core::playback::{self, LaunchRequest, LaunchedPlayer, PlayerManager};
 use stream_hub_core::reports;
 use stream_hub_core::resolver::{self, DiscoveredCandidate, DiscoveryLimits, EventKind};
@@ -33,6 +36,7 @@ use stream_hub_core::site_profile::{self, SiteProfile};
 use stream_hub_core::source::{
     self, Candidate, CandidateHealth, CandidateOrigin, ChannelKind, REDZONE_GAME_ID,
 };
+use stream_hub_core::stream_telemetry::{StreamTelemetry, TelemetrySample};
 use stream_hub_core::team_assets::{self, TeamAssets};
 use stream_hub_core::warm_cache::{
     self, CacheLimits, ClickAction, WARM_WAIT_SECONDS, WarmRecord, WarmState,
@@ -234,6 +238,9 @@ impl UrlOpener for BrowserUrlOpener {
 pub trait PlayerLauncher: Send + Sync {
     fn launch(&self, request: LaunchRequest) -> Result<LaunchedPlayer, String>;
     fn stop(&self, stream_id: &str) -> Result<(), String>;
+    fn finished(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub struct CorePlayerLauncher {
@@ -1520,6 +1527,11 @@ struct App {
     session_status: String,
     choose_stream_mode: bool,
     chosen_stream_id: Option<String>,
+    device_capability: DeviceCapability,
+    network_capability: NetworkCapability,
+    stream_telemetry: StreamTelemetry,
+    selection_policy: stream_hub_core::adaptive_selection::SelectionPolicy,
+    last_telemetry_poll: Instant,
 }
 
 impl App {
@@ -1577,6 +1589,8 @@ impl App {
         let source_chooser: Arc<dyn SourceFileChooser> = Arc::new(NativeSourceFileChooser);
         let config_saver: Arc<dyn DefaultConfigSaver> = Arc::new(NativeDefaultConfigSaver);
         let warm_runner: Arc<dyn WarmDiscoveryRunner> = Arc::new(NetworkWarmRunner);
+        let device_capability = DeviceCapability::new(&config.player);
+        let selection_policy = SelectionPolicy::new(&config);
         let mut app = Self {
             runtime,
             launcher,
@@ -1625,6 +1639,11 @@ impl App {
             session_status,
             choose_stream_mode: false,
             chosen_stream_id: None,
+            device_capability,
+            network_capability: NetworkCapability::new(),
+            stream_telemetry: StreamTelemetry::default(),
+            selection_policy,
+            last_telemetry_poll: Instant::now(),
         };
         if warm_cache::warm_trigger(app.clock.now()) {
             app.start_warm_pass(None, Some("Warm window started"));
@@ -2156,7 +2175,24 @@ impl App {
             .cloned()
             .collect();
         source::rank_candidates(&mut candidates);
+        let mut scored = self.scored_candidates(&candidates);
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.into_iter().map(|(candidate, _)| candidate).collect()
+    }
+
+    fn scored_candidates(&self, candidates: &[Candidate]) -> Vec<(Candidate, f64)> {
         candidates
+            .iter()
+            .cloned()
+            .map(|candidate| {
+                let score = self.selection_policy.score_candidate(
+                    &candidate,
+                    &self.device_capability,
+                    &self.network_capability,
+                );
+                (candidate, score)
+            })
+            .collect()
     }
 
     fn watch_game(&mut self, game_id: &str) {
@@ -2301,9 +2337,14 @@ impl App {
         } else {
             Some(self.place_launched(&launched, placed))
         };
+        let capacity_note = if self.device_capability.check_concurrency_warning().is_some() {
+            " (capacity warning)"
+        } else {
+            ""
+        };
         self.status = format!(
-            "Watching {} via {} ({}) — {}",
-            label, chosen.id, launched.player, chosen.reason
+            "Watching {} via {} ({}) — {}{}",
+            label, chosen.id, launched.player, chosen.reason, capacity_note
         );
         self.active.insert(
             chosen.id.clone(),
@@ -2314,6 +2355,7 @@ impl App {
                 launched,
             },
         );
+        self.device_capability.set_active_streams(self.active.len());
         if self.layout_mode == LayoutMode::Grid {
             self.arrange_grid(&display.id);
         } else if let Some(placement) = placement {
@@ -2451,6 +2493,8 @@ impl App {
             .records
             .retain(|record| record.stream_id != stream_id);
         let _ = layout::save_state(&self.layout_state);
+        self.device_capability.set_active_streams(self.active.len());
+        self.stream_telemetry.handle_disconnect(stream_id);
     }
 
     fn reap_finished_players(&mut self) {
@@ -2465,6 +2509,56 @@ impl App {
             self.status = format!("Stream ended: {}", finished[0]);
         } else {
             self.status = format!("{} streams ended", finished.len());
+        }
+    }
+
+    fn poll_stream_telemetry(&mut self) {
+        if self.last_telemetry_poll.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        self.last_telemetry_poll = Instant::now();
+        self.network_capability.update_age();
+        let active: Vec<(String, String, String)> = self
+            .active
+            .iter()
+            .map(|(id, window)| {
+                (
+                    id.clone(),
+                    window.player.clone(),
+                    window.launched.endpoint.clone(),
+                )
+            })
+            .collect();
+        for (stream_id, player, endpoint) in active {
+            if player != "mpv" {
+                continue;
+            }
+            match self.runtime.block_on(mpv_ipc::query_telemetry_with_timeout(
+                &endpoint,
+                Duration::from_millis(150),
+            )) {
+                Ok(snapshot) => {
+                    let cache_state = if snapshot.buffering || snapshot.paused {
+                        CacheState::Stale
+                    } else {
+                        CacheState::Fresh
+                    };
+                    self.stream_telemetry.record_sample(
+                        &stream_id,
+                        TelemetrySample {
+                            timestamp: Instant::now(),
+                            bitrate_kbps: snapshot.bitrate_kbps,
+                            resolution: (snapshot.width, snapshot.height),
+                            frame_rate: snapshot.frame_rate,
+                            dropped_frames: snapshot.dropped_frames,
+                            cache_state,
+                        },
+                    );
+                }
+                Err(_) => {
+                    self.stream_telemetry.handle_disconnect(&stream_id);
+                }
+            }
         }
     }
 
@@ -2632,12 +2726,13 @@ impl App {
         let mut choose_stream = self.choose_stream_mode;
         ui.checkbox(&mut choose_stream, "Choose stream");
         self.choose_stream_mode = choose_stream;
-        for candidate in &candidates {
+        let scored = self.scored_candidates(&candidates);
+        for (candidate, score) in &scored {
             let label = candidate.label.clone();
             let reason = candidate.reason.clone();
             let id = candidate.id.clone();
             ui.horizontal(|ui| {
-                ui.label(format!("{label}: {reason}"));
+                ui.label(format!("{label}: {reason} [score {score:.1}]"));
                 if ui.button("Launch").clicked() {
                     let _ = self.launch_candidate(candidate.clone(), &id);
                 }
@@ -2802,6 +2897,7 @@ impl eframe::App for App {
         self.check_auto_warm(now);
         self.poll_pending_click();
         self.reap_finished_players();
+        self.poll_stream_telemetry();
         self.check_display_topology(frame);
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Games");
