@@ -20,7 +20,8 @@ const NFL_TEAMS_URL: &str =
     "https://github.com/nflverse/nflverse-data/releases/download/teams/teams_colors_logos.csv";
 const CFB_TEAMS_URL: &str = "https://raw.githubusercontent.com/sportsdataverse/cfbfastR-data/main/teams/teams_colors_logos.csv";
 pub const CACHE_VERSION: u32 = 5;
-pub const MAX_TEAM_ASSET_ROWS: usize = 4096;
+pub const MAX_TEAM_ASSET_ROWS: usize = 128;
+pub const MAX_CFB_TEAM_ASSET_ROWS: usize = 4096;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_IMAGE_DOWNLOADS: usize = 8;
 const ALLOWED_ASSET_HOSTS: [&str; 6] = [
@@ -277,6 +278,8 @@ pub struct CsvTeamAssetsProvider<C> {
     http: C,
     cache_root: PathBuf,
     settings: ScheduleConfig,
+    max_rows: usize,
+    lenient_columns: bool,
 }
 
 pub type NflTeamAssetsProvider<C> = CsvTeamAssetsProvider<C>;
@@ -301,12 +304,20 @@ where
         cache_root: PathBuf,
         settings: ScheduleConfig,
     ) -> Self {
+        let dataset_name = dataset_name.into();
+        let (max_rows, lenient_columns) = if dataset_name.eq_ignore_ascii_case("cfb") {
+            (MAX_CFB_TEAM_ASSET_ROWS, true)
+        } else {
+            (MAX_TEAM_ASSET_ROWS, false)
+        };
         Self {
-            dataset_name: dataset_name.into(),
+            dataset_name,
             dataset_url: dataset_url.into(),
             http,
             cache_root,
             settings,
+            max_rows,
+            lenient_columns,
         }
     }
 
@@ -323,7 +334,11 @@ where
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.cache_root.join("team-assets").join(&self.dataset_name)
+        if self.dataset_name == "nfl" {
+            self.cache_root.join("team-assets")
+        } else {
+            self.cache_root.join("team-assets").join(&self.dataset_name)
+        }
     }
 
     fn dataset_cache_path(&self) -> PathBuf {
@@ -399,7 +414,11 @@ where
                 Ok(self.snapshot(entry, true, warnings))
             }
             Ok(response) => {
-                let (rows, parse_warnings) = parse_team_assets(&response.body)?;
+                let (rows, parse_warnings) = parse_team_assets_with_options(
+                    &response.body,
+                    self.max_rows,
+                    self.lenient_columns,
+                )?;
                 warnings.extend(parse_warnings);
                 let previous = cached.as_ref().map(|entry| &entry.teams);
                 let teams = self.cache_images(&rows, previous, &mut warnings).await;
@@ -529,9 +548,12 @@ where
             row_score > cur_score
         };
         for (row_index, row) in rows.iter().enumerate() {
-            let alias_key = normalize_key(&row.team_name);
-            if !alias_key.is_empty() {
-                alias_rows.push((alias_key, row.abbreviation.clone(), row.logo_url.clone()));
+            if self.lenient_columns {
+                let alias_key = normalize_key(&row.team_name);
+                let abbr_key = normalize_key(&row.abbreviation);
+                if !alias_key.is_empty() && alias_key != abbr_key {
+                    alias_rows.push((alias_key, row.abbreviation.clone(), row.logo_url.clone()));
+                }
             }
             for (kind_index, kind, url) in [
                 (0usize, "logo", row.logo_url.as_deref()),
@@ -626,18 +648,20 @@ where
                 team.wordmark = path;
             }
         }
-        // Allow schedule names/aliases to resolve to loaded CFB/NFL assets.
-        let mut alias_rows_sorted = alias_rows;
-        alias_rows_sorted.sort();
-        alias_rows_sorted.dedup();
-        for (alias, abbr, _logo_url) in alias_rows_sorted {
-            if teams.contains_key(&alias) {
-                continue;
-            }
-            if let Some(asset) = teams.get(&abbr) {
-                let mut alias_asset = asset.clone();
-                alias_asset.abbreviation = alias.clone();
-                teams.insert(alias, alias_asset);
+        if self.lenient_columns {
+            // Allow schedule names/aliases to resolve to loaded CFB assets.
+            let mut alias_rows_sorted = alias_rows;
+            alias_rows_sorted.sort();
+            alias_rows_sorted.dedup();
+            for (alias, abbr, _logo_url) in alias_rows_sorted {
+                if teams.contains_key(&alias) {
+                    continue;
+                }
+                if let Some(asset) = teams.get(&abbr) {
+                    let mut alias_asset = asset.clone();
+                    alias_asset.abbreviation = alias.clone();
+                    teams.insert(alias, alias_asset);
+                }
             }
         }
         teams
@@ -744,34 +768,53 @@ fn asset_filename(abbreviation: &str, kind: &str) -> String {
 pub fn parse_team_assets(
     bytes: &[u8],
 ) -> Result<(Vec<TeamAssetRow>, Vec<String>), TeamAssetsError> {
+    parse_team_assets_with_options(bytes, MAX_TEAM_ASSET_ROWS, false)
+}
+
+pub fn parse_team_assets_with_options(
+    bytes: &[u8],
+    max_rows: usize,
+    lenient_columns: bool,
+) -> Result<(Vec<TeamAssetRow>, Vec<String>), TeamAssetsError> {
     let mut reader = csv::Reader::from_reader(bytes);
     let headers = reader.headers().map_err(|source| TeamAssetsError::Io {
         path: PathBuf::from("team-assets.csv"),
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, source.to_string()),
     })?;
     let headers = headers.clone();
-    let has_abbr = ["team_abbr", "abbreviation", "school_abbrev", "abbr"]
-        .iter()
-        .any(|c| headers.iter().any(|h| h == *c));
-    let has_name = ["team_name", "school", "name"]
-        .iter()
-        .any(|c| headers.iter().any(|h| h == *c));
-    if !has_abbr || !has_name {
-        return Err(TeamAssetsError::MissingColumn {
-            column: if !has_abbr {
-                "team_abbr/abbreviation".to_owned()
-            } else {
-                "team_name/school".to_owned()
-            },
-        });
+    if lenient_columns {
+        let has_abbr = ["team_abbr", "abbreviation", "school_abbrev", "abbr"]
+            .iter()
+            .any(|c| headers.iter().any(|h| h == *c));
+        let has_name = ["team_name", "school", "name"]
+            .iter()
+            .any(|c| headers.iter().any(|h| h == *c));
+        if !has_abbr || !has_name {
+            return Err(TeamAssetsError::MissingColumn {
+                column: if !has_abbr {
+                    "team_abbr/abbreviation".to_owned()
+                } else {
+                    "team_name/school".to_owned()
+                },
+            });
+        }
+    } else {
+        let required = ["team_abbr", "team_name", "team_color", "team_color2"];
+        for column in required {
+            if !headers.iter().any(|header| header == column) {
+                return Err(TeamAssetsError::MissingColumn {
+                    column: column.to_owned(),
+                });
+            }
+        }
     }
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
     for (index, record) in reader.records().enumerate() {
         let row_number = index + 2;
-        if rows.len() >= MAX_TEAM_ASSET_ROWS {
+        if rows.len() >= max_rows {
             warnings.push(format!(
-                "ignoring team row {row_number} and later: at most {MAX_TEAM_ASSET_ROWS} teams are used; trim the CSV"
+                "ignoring team row {row_number} and later: at most {max_rows} teams are used; trim the CSV"
             ));
             break;
         }
