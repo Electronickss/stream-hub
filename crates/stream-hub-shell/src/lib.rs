@@ -2732,7 +2732,8 @@ impl App {
             let reason = candidate.reason.clone();
             let id = candidate.id.clone();
             ui.horizontal(|ui| {
-                ui.label(format!("{label}: {reason} [score {score:.1}]"));
+                ui.label(format!("{label}: {reason}"));
+                ui.small(format!("score {:.1}", score));
                 if ui.button("Launch").clicked() {
                     let _ = self.launch_candidate(candidate.clone(), &id);
                 }
