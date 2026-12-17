@@ -2120,7 +2120,7 @@ fn matchup_identity_uses_full_team_names() {
     let assets = named_assets(&[("KC", "Kansas City Chiefs"), ("BAL", "Baltimore Ravens")]);
     assert_eq!(
         stream_hub_shell::matchup_identity_text("KC", "BAL", &assets),
-        "Kansas City Chiefs at Baltimore Ravens"
+        "Away: Kansas City Chiefs  @  Home: Baltimore Ravens"
     );
 }
 
@@ -2311,10 +2311,15 @@ fn board_tile_shows_full_matchup_and_warm_state() {
     harness.run();
 
     let expected_label = format!(
-        "Kansas City Chiefs at Baltimore Ravens — {} — 0 candidate(s) — warm: fresh",
+        "Away: Kansas City Chiefs  @  Home: Baltimore Ravens — {} — 0 candidate(s) — warm: fresh",
         event.kickoff_at.with_timezone(&Local).format("%a %H:%M")
     );
-    assert!(harness.query_by_label(expected_label.as_str()).is_some());
+    assert!(
+        harness
+            .query_all_by_label(expected_label.as_str())
+            .next()
+            .is_some()
+    );
     assert!(harness.query_by_label_contains("warm: fresh").is_some());
 }
 
@@ -2432,8 +2437,8 @@ fn multiple_board_tiles_keep_independent_window_state() {
     harness.run();
 
     for label in [
-        "Watch Kansas City Chiefs at Baltimore Ravens",
-        "Watch New York Giants at Dallas Cowboys",
+        "Watch Away: Kansas City Chiefs  @  Home: Baltimore Ravens",
+        "Watch Away: New York Giants  @  Home: Dallas Cowboys",
     ] {
         harness.get_by_label(label).click();
         harness.run();
