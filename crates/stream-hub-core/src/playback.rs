@@ -92,6 +92,8 @@ struct PlayerProcess {
     endpoint: String,
     child: Box<dyn ChildWrapper>,
     header_file: Option<PathBuf>,
+    player_id: String,
+    reaped: bool,
 }
 
 #[derive(Default)]
@@ -192,6 +194,8 @@ impl PlayerManager {
                 endpoint: endpoint.clone(),
                 child,
                 header_file,
+                player_id: player_id.clone(),
+                reaped: false,
             },
         );
         Ok(LaunchedPlayer {
@@ -212,8 +216,16 @@ impl PlayerManager {
                 stream: stream_id.into(),
                 source: std::io::Error::new(std::io::ErrorKind::NotFound, "stream is not running"),
             })?;
-        let kill_result = process.child.kill();
-        let wait_result = process.child.wait().map(|_| ());
+        let kill_result = if process.reaped {
+            Ok(())
+        } else {
+            process.child.kill()
+        };
+        let wait_result = if process.reaped {
+            Ok(())
+        } else {
+            process.child.wait().map(|_| ())
+        };
         remove_stale_endpoint(&process.endpoint);
         if let Some(path) = &process.header_file {
             let _ = fs::remove_file(path);
@@ -239,9 +251,18 @@ impl PlayerManager {
                 continue;
             };
             match process.child.try_wait() {
-                Ok(Some(_)) => finished.push(id),
+                Ok(Some(_)) => {
+                    process.reaped = true;
+                    if process.player_id != "browser" {
+                        finished.push(id);
+                    }
+                }
                 Ok(None) => {}
-                Err(_) => finished.push(id),
+                Err(_) => {
+                    if process.player_id != "browser" {
+                        finished.push(id);
+                    }
+                }
             }
         }
         for id in &finished {
@@ -413,5 +434,85 @@ fn remove_stale_endpoint(endpoint: &str) {
     let path = Path::new(endpoint);
     if path.exists() {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::process::ExitStatus;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct FailingTryWaitChild {
+        killed: Arc<AtomicBool>,
+        waited: Arc<AtomicBool>,
+    }
+
+    impl ChildWrapper for FailingTryWaitChild {
+        fn inner(&self) -> &dyn ChildWrapper {
+            self
+        }
+
+        fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+            self
+        }
+
+        fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+            self
+        }
+
+        fn id(&self) -> u32 {
+            0
+        }
+
+        fn try_clone(&self) -> Option<Box<dyn ChildWrapper>> {
+            None
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            Err(io::Error::other("try_wait failed"))
+        }
+
+        fn kill(&mut self) -> io::Result<()> {
+            self.killed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.waited.store(true, Ordering::SeqCst);
+            Err(io::Error::other("wait should be skipped"))
+        }
+    }
+
+    #[test]
+    fn browser_try_wait_error_keeps_stream_killable() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let waited = Arc::new(AtomicBool::new(false));
+        let child = FailingTryWaitChild {
+            killed: Arc::clone(&killed),
+            waited: Arc::clone(&waited),
+        };
+        let manager = PlayerManager::default();
+        manager.players.lock().unwrap().insert(
+            "game-one".into(),
+            PlayerProcess {
+                endpoint: "stream-hub-test-try-wait-error.sock".into(),
+                child: Box::new(child),
+                header_file: None,
+                player_id: "browser".into(),
+                reaped: false,
+            },
+        );
+
+        assert!(manager.finished().is_empty());
+        assert_eq!(manager.running(), vec!["game-one".to_string()]);
+        let stop = manager.stop("game-one");
+        assert!(stop.is_err(), "wait error should surface");
+        assert!(killed.load(Ordering::SeqCst));
+        assert!(waited.load(Ordering::SeqCst));
+        assert!(manager.running().is_empty());
     }
 }

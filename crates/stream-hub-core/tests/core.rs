@@ -1319,6 +1319,65 @@ async fn concurrent_players_can_be_stopped_individually() {
     clear_data_root();
 }
 
+#[tokio::test]
+async fn browser_handoff_does_not_finish_when_launcher_exits() {
+    if cfg!(windows) {
+        return;
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    set_data_root(temp.path());
+    let bin = temp.path().join("open");
+    let marker = temp.path().join("browser-opened");
+    fs::write(&bin, "#!/bin/sh\n: > \"$STREAM_HUB_TEST_MARKER\"\nexit 0\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let original_path = std::env::var("PATH").unwrap_or_default();
+    unsafe {
+        std::env::set_var("PATH", temp.path());
+        std::env::set_var("STREAM_HUB_TEST_MARKER", &marker);
+    }
+    let mut commands = BTreeMap::new();
+    commands.insert("browser".into(), PlayerCommand::new("open", ["{url}"]));
+    let config = PlayerConfig {
+        preferred: Some("browser".into()),
+        commands,
+    };
+    let manager = PlayerManager::new(config);
+    let launched = manager
+        .launch(LaunchRequest::new(
+            "game-one",
+            "https://example.invalid/watch",
+        ))
+        .unwrap();
+    for _ in 0..500 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(StdDuration::from_millis(10));
+    }
+    std::thread::sleep(StdDuration::from_millis(100));
+    let finished = manager.finished();
+    let running = manager.running();
+    let stopped = manager.stop("game-one");
+    drop(manager);
+    unsafe {
+        std::env::set_var("PATH", original_path);
+        std::env::remove_var("STREAM_HUB_TEST_MARKER");
+    }
+    clear_data_root();
+    assert!(marker.exists());
+    assert_eq!(launched.player, "browser");
+    assert!(
+        finished.is_empty(),
+        "browser launcher exit must not end the stream"
+    );
+    assert_eq!(running, vec!["game-one".to_string()]);
+    stopped.unwrap();
+    assert!(!std::path::Path::new(&launched.endpoint).exists());
+}
+
 #[test]
 fn preset_candidates_have_no_real_stream_urls() {
     let yaml = source::starter_source_yaml("2024_01_KC_BAL", "sportsurge");
