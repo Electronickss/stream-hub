@@ -71,6 +71,8 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Build release binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '10.15' || '' }}
         run: cargo build --release --target ${{ matrix.target }} -p ${{ matrix.package }}
       - name: Prepare release asset
         shell: bash
@@ -112,7 +114,7 @@ jobs:
             <key>CFBundleVersion</key>
             <string>${build_version}</string>
             <key>LSMinimumSystemVersion</key>
-            <string>11.0</string>
+            <string>10.15</string>
             <key>NSHighResolutionCapable</key>
             <true/>
           </dict>

@@ -3275,6 +3275,62 @@ fn stage_one_rejects_off_host_and_private_fetch_targets() {
 }
 
 #[test]
+fn stage_one_accepts_nflbite_companion_host_links() {
+    let games = sample_games();
+    let now = Chicago
+        .with_ymd_and_hms(2024, 9, 8, 13, 30, 0)
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut assets = sample_assets(now);
+    assets.teams.insert(
+        "KC".to_owned(),
+        TeamAsset {
+            abbreviation: "KC".to_owned(),
+            team_name: "Kansas City Chiefs".to_owned(),
+            primary_color: None,
+            secondary_color: None,
+            logo: None,
+            wordmark: None,
+        },
+    );
+    assets.teams.insert(
+        "BAL".to_owned(),
+        TeamAsset {
+            abbreviation: "BAL".to_owned(),
+            team_name: "Baltimore Ravens".to_owned(),
+            primary_color: None,
+            secondary_color: None,
+            logo: None,
+            wordmark: None,
+        },
+    );
+    let home = AggregatorRegistry::seed()
+        .by_id("nflbite-home")
+        .unwrap()
+        .clone();
+    let profile = site_profile::profile_for(&home.url);
+    let html = r#"
+        <a href="https://links.nflbite.run/Kansas-City-Chiefs-vs-Baltimore-Ravens/70100"><span>LIVE NOW</span> Baltimore Ravens Kansas City Chiefs</a>
+    "#;
+    let links = resolver::extract_stage_one(
+        html,
+        &home.url,
+        &home,
+        &profile,
+        &games,
+        now,
+        Some(&assets),
+        40,
+    );
+    assert_eq!(links.len(), 1);
+    assert_eq!(
+        links[0].url,
+        "https://links.nflbite.run/Kansas-City-Chiefs-vs-Baltimore-Ravens/70100"
+    );
+    assert_eq!(links[0].event_key, resolver::event_key_for_game(&games[0]));
+}
+
+#[test]
 fn stage_two_rejects_private_stream_targets() {
     let home = AggregatorRegistry::seed()
         .by_id("nflbite-home")

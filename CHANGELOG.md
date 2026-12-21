@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.4] - 2026-12-21
+
+### Fixed
+- Fixed NFLBite discovery missing live games when stream links were served from the `links.nflbite.run` companion host.
+- Set the macOS release bundle minimum system version and deployment target to 10.15.
+
 ## [0.2.3] - 2026-12-20
 
 ### Fixed
