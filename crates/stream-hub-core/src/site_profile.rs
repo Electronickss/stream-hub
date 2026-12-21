@@ -218,9 +218,24 @@ fn nflbite_profile() -> SiteProfile {
         host: "www.nflbite.is".into(),
         display_name: "NFLBite".into(),
         verdict: SiteVerdict::Supported,
-        canonical_url_patterns: vec!["www.nflbite.is".into()],
-        landing_path_patterns: vec!["/".into(), "/nfl-streams".into()],
-        matchup_path_patterns: vec!["/nfl-".into(), "/live-".into(), "/nfl-streams".into()],
+        canonical_url_patterns: vec![
+            "www.nflbite.is".into(),
+            "nflbite.is".into(),
+            "links.nflbite.run".into(),
+            "nflbite.run".into(),
+        ],
+        landing_path_patterns: vec![
+            "/".into(),
+            "/nfl-streams".into(),
+            "/nflstreams".into(),
+            "/nflstreams/".into(),
+        ],
+        matchup_path_patterns: vec![
+            "/nfl-".into(),
+            "/live-".into(),
+            "/nfl-streams".into(),
+            "/nflstreams".into(),
+        ],
         redzone_path_patterns: vec!["/nfl-redzone-live-stream/".into(), "redzone".into()],
         stream_path_patterns: vec![
             "watch".into(),
