@@ -1319,12 +1319,9 @@ async fn concurrent_players_can_be_stopped_individually() {
     clear_data_root();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn browser_handoff_does_not_finish_when_launcher_exits() {
-    if cfg!(windows) {
-        return;
-    }
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let _guard = ENV_LOCK.lock().await;
     let temp = tempfile::tempdir().unwrap();
