@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.3] - 2026-12-20
+
+### Fixed
+- Fixed warm macOS/browser stream launches being cleared immediately after the browser handoff launcher exited.
+
 ## [0.2.2] - 2026-12-15
 
 ### Added
